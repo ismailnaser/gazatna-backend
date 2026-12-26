@@ -1,5 +1,5 @@
 import re
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from django.conf import settings
 from django.http import HttpResponse, JsonResponse
@@ -57,6 +57,29 @@ def _forwarded_frontend_origin(request) -> str:
     if not proto:
         proto = "https" if request.is_secure() else "http"
     return f"{proto}://{forwarded}".rstrip("/")
+
+
+class DecodePathInfoMiddleware:
+    """Decode percent-encoded PATH_INFO left raw by the WSGI server.
+
+    LiteSpeed/Passenger on cPanel forwards PATH_INFO percent-encoded, so URL
+    kwargs (e.g. Arabic subject names) arrive as %D8%B9... and never match
+    stored values. WSGI servers that decode themselves are unaffected.
+    """
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        path_info = request.path_info or ""
+        if "%" in path_info:
+            decoded = unquote(path_info)
+            if decoded != path_info:
+                request.path_info = decoded
+                request.META["PATH_INFO"] = decoded
+                if request.path and request.path.endswith(path_info):
+                    request.path = request.path[: -len(path_info)] + decoded
+        return self.get_response(request)
 
 
 class CookieAuthOriginMiddleware:

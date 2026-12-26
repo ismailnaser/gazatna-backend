@@ -1,10 +1,11 @@
-from django.test import SimpleTestCase
+from django.test import RequestFactory, SimpleTestCase
 
 from config.media_access import (
     is_public_media_path,
     normalize_media_path,
     user_can_access_media,
 )
+from config.middleware import DecodePathInfoMiddleware
 from config.serializers import ScheduleSerializer
 from config.api_views import _schedule_entry_text
 
@@ -61,3 +62,21 @@ class MediaPathTests(SimpleTestCase):
 
         self.assertTrue(user_can_access_media(User(), "payments/r.pdf"))
 
+
+
+class DecodePathInfoMiddlewareTests(SimpleTestCase):
+    def _apply(self, path_info):
+        rf = RequestFactory()
+        request = rf.request(REQUEST_METHOD="GET", PATH_INFO=path_info)
+        middleware = DecodePathInfoMiddleware(lambda req: req)
+        return middleware(request)
+
+    def test_decodes_percent_encoded_arabic_subject(self):
+        request = self._apply("/api/parent/subjects/%D8%B9%D9%84%D9%88%D9%85/")
+        self.assertEqual(request.path_info, "/api/parent/subjects/علوم/")
+        self.assertEqual(request.path, "/api/parent/subjects/علوم/")
+        self.assertEqual(request.META["PATH_INFO"], "/api/parent/subjects/علوم/")
+
+    def test_keeps_plain_ascii_path(self):
+        request = self._apply("/api/parent/subjects/UVD/")
+        self.assertEqual(request.path_info, "/api/parent/subjects/UVD/")
