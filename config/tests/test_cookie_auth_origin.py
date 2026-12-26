@@ -32,3 +32,21 @@ class CookieAuthOriginMiddlewareTests(SimpleTestCase):
         request = self._patch(HTTP_HOST="127.0.0.1:8001", HTTP_ORIGIN="https://evil.example")
         response = self.middleware(request)
         self.assertEqual(response.status_code, 403)
+
+    def test_blocks_same_site_sec_fetch_site(self):
+        request = self._patch(
+            HTTP_HOST="127.0.0.1:8001",
+            HTTP_SEC_FETCH_SITE="same-site",
+            HTTP_ORIGIN="https://sub.evil.example",
+        )
+        response = self.middleware(request)
+        self.assertEqual(response.status_code, 403)
+
+    def test_blocks_forwarded_host_alone_without_allowed_origin(self):
+        request = self._patch(
+            HTTP_HOST="127.0.0.1:8001",
+            HTTP_X_FORWARDED_HOST="evil.example",
+            HTTP_ORIGIN="https://evil.example",
+        )
+        response = self.middleware(request)
+        self.assertEqual(response.status_code, 403)

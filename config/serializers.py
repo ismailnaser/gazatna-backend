@@ -1,6 +1,8 @@
 from rest_framework import serializers
 import re
 
+from django.db import transaction
+
 from config.media_access import build_media_url
 
 from academics.models import AcademicTerm, AcademicYear, ClassGradebook, ClassSubjectAssignment, Grade, SchoolClass, Student, StudentDocument, Subject, SubjectGrade
@@ -205,6 +207,7 @@ class SubjectWriteSerializer(serializers.ModelSerializer):
                 academic_term=term,
             )
 
+    @transaction.atomic
     def create(self, validated_data):
         class_ids = validated_data.pop("classIds", None)
         subject = Subject.objects.create(**validated_data)
@@ -212,6 +215,7 @@ class SubjectWriteSerializer(serializers.ModelSerializer):
             self._sync_class_assignments(subject, class_ids)
         return subject
 
+    @transaction.atomic
     def update(self, instance, validated_data):
         class_ids = validated_data.pop("classIds", None)
         instance = super().update(instance, validated_data)
@@ -309,6 +313,7 @@ class StudentSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"classId": "يجب اختيار فصل وشعبة"})
         return attrs
 
+    @transaction.atomic
     def create(self, validated_data):
         student_number = validated_data.get("student_number") or next_numeric_username()
         while Student.objects.filter(student_number=student_number).exists():
@@ -596,6 +601,64 @@ class TeacherProfileSerializer(serializers.ModelSerializer):
         return data
 
 
+class PublicTeacherProfileSerializer(serializers.ModelSerializer):
+    """Public faculty directory — never expose contact, identity or account fields."""
+
+    subject = serializers.SerializerMethodField()
+    subjects = serializers.SerializerMethodField()
+    imageUrl = serializers.SerializerMethodField()
+    imageGradient = serializers.CharField(source="image_gradient", read_only=True)
+    teachingClasses = serializers.SerializerMethodField()
+    staffTypeId = serializers.PrimaryKeyRelatedField(source="staff_type", read_only=True)
+    staffTypeName = serializers.CharField(source="staff_type.name", read_only=True)
+    isTeacher = serializers.BooleanField(source="staff_type.is_teacher", read_only=True)
+    nameEn = serializers.CharField(source="name_en", read_only=True)
+
+    class Meta:
+        model = TeacherProfile
+        fields = [
+            "id",
+            "staffTypeId",
+            "staffTypeName",
+            "isTeacher",
+            "name",
+            "nameEn",
+            "subject",
+            "subjects",
+            "experience",
+            "bio",
+            "imageUrl",
+            "imageGradient",
+            "is_public",
+            "teachingClasses",
+        ]
+        read_only_fields = fields
+
+    def get_imageUrl(self, obj):
+        if not obj.image:
+            return None
+        request = self.context.get("request")
+        return build_media_url(request, obj.image) or obj.image.url
+
+    def get_subject(self, obj):
+        return "، ".join(s.name for s in obj.teaching_subjects.all())
+
+    def get_subjects(self, obj):
+        return [s.name for s in obj.teaching_subjects.all()]
+
+    def get_teachingClasses(self, obj):
+        from staff.assignment_validation import teacher_school_classes
+
+        return SchoolClassSerializer(teacher_school_classes(obj), many=True).data
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        data["id"] = str(data["id"])
+        if data.get("staffTypeId") is not None:
+            data["staffTypeId"] = str(data["staffTypeId"])
+        return data
+
+
 class TeacherWriteSerializer(serializers.ModelSerializer):
     userId = serializers.PrimaryKeyRelatedField(
         source="user",
@@ -816,10 +879,8 @@ class QuizQuestionSerializer(serializers.ModelSerializer):
 
 
 class HomeworkSerializer(serializers.ModelSerializer):
-    classId = serializers.PrimaryKeyRelatedField(source="school_class", queryset=SchoolClass.objects.all())
-    teacherId = serializers.PrimaryKeyRelatedField(
-        source="teacher", queryset=TeacherProfile.objects.all(), required=False
-    )
+    classId = serializers.PrimaryKeyRelatedField(source="school_class", read_only=True)
+    teacherId = serializers.PrimaryKeyRelatedField(source="teacher", read_only=True)
     dueDate = serializers.DateField(source="due_date", format="%Y-%m-%d")
     startAt = serializers.DateTimeField(source="start_at", required=False, allow_null=True)
     endAt = serializers.DateTimeField(source="end_at", required=False, allow_null=True)
@@ -981,10 +1042,8 @@ class HomeworkSubmissionSerializer(serializers.ModelSerializer):
 
 
 class QuizSerializer(serializers.ModelSerializer):
-    classId = serializers.PrimaryKeyRelatedField(source="school_class", queryset=SchoolClass.objects.all())
-    teacherId = serializers.PrimaryKeyRelatedField(
-        source="teacher", queryset=TeacherProfile.objects.all(), required=False
-    )
+    classId = serializers.PrimaryKeyRelatedField(source="school_class", read_only=True)
+    teacherId = serializers.PrimaryKeyRelatedField(source="teacher", read_only=True)
     dueDate = serializers.DateField(source="due_date", format="%Y-%m-%d")
     startAt = serializers.DateTimeField(source="start_at")
     endAt = serializers.DateTimeField(source="end_at", required=False, allow_null=True)
@@ -1196,14 +1255,14 @@ class QuizSubmissionSerializer(serializers.ModelSerializer):
         if hide and (not instance.quiz.grades_visible or not data.get("fullyGraded")):
             data["score"] = None
             data["autoScore"] = None
+            data["manualScores"] = {}
+            data["teacherNote"] = ""
         return data
 
 
 class SubjectAnnouncementSerializer(serializers.ModelSerializer):
-    classId = serializers.PrimaryKeyRelatedField(source="school_class", queryset=SchoolClass.objects.all())
-    teacherId = serializers.PrimaryKeyRelatedField(
-        source="teacher", queryset=TeacherProfile.objects.all(), required=False
-    )
+    classId = serializers.PrimaryKeyRelatedField(source="school_class", read_only=True)
+    teacherId = serializers.PrimaryKeyRelatedField(source="teacher", read_only=True)
     groupId = serializers.UUIDField(source="group_id", read_only=True)
     className = serializers.CharField(source="school_class.name", read_only=True)
     teacherName = serializers.CharField(source="teacher.name", read_only=True)
@@ -1243,10 +1302,8 @@ MATERIAL_CATEGORY_LABELS = {
 
 
 class SubjectMaterialSerializer(serializers.ModelSerializer):
-    classId = serializers.PrimaryKeyRelatedField(source="school_class", queryset=SchoolClass.objects.all())
-    teacherId = serializers.PrimaryKeyRelatedField(
-        source="teacher", queryset=TeacherProfile.objects.all(), required=False
-    )
+    classId = serializers.PrimaryKeyRelatedField(source="school_class", read_only=True)
+    teacherId = serializers.PrimaryKeyRelatedField(source="teacher", read_only=True)
     groupId = serializers.UUIDField(source="group_id", read_only=True)
     className = serializers.CharField(source="school_class.name", read_only=True)
     teacherName = serializers.CharField(source="teacher.name", read_only=True)
@@ -1298,6 +1355,7 @@ class PaymentNoticeSerializer(serializers.ModelSerializer):
     class Meta:
         model = PaymentNotice
         fields = ["id", "studentName", "declaredAmount", "amount", "date", "status", "note", "receiptUrl"]
+        read_only_fields = fields
 
     def get_receiptUrl(self, obj):
         if not obj.receipt:
@@ -1468,6 +1526,7 @@ class FeePlanSerializer(serializers.ModelSerializer):
                 end_date=row.get("end_date") or None,
             )
 
+    @transaction.atomic
     def create(self, validated_data):
         installments_data = validated_data.pop("installments", [])
         grades = validated_data.pop("grades", [])
@@ -1477,6 +1536,7 @@ class FeePlanSerializer(serializers.ModelSerializer):
         self._save_installments(plan, installments_data)
         return plan
 
+    @transaction.atomic
     def update(self, instance, validated_data):
         installments_data = validated_data.pop("installments", None)
         grades = validated_data.pop("grades", None)
@@ -1510,6 +1570,14 @@ class NewsItemSerializer(serializers.ModelSerializer):
             "gradient", "featured", "image", "imageUrl", "images",
         ]
         extra_kwargs = {"image": {"write_only": True}}
+
+    def validate(self, attrs):
+        from config.html_sanitize import sanitize_html
+
+        for field in ("title", "description", "body"):
+            if field in attrs and isinstance(attrs[field], str):
+                attrs[field] = sanitize_html(attrs[field])
+        return attrs
 
     def _absolute_url(self, request, file_field):
         if not file_field:
@@ -1567,6 +1635,17 @@ class ProgramSerializer(serializers.ModelSerializer):
     class Meta:
         model = Program
         fields = ["id", "title", "grades", "desc", "features", "accent"]
+
+    def validate(self, attrs):
+        from config.html_sanitize import sanitize_html
+
+        for field in ("title", "grades", "description", "accent"):
+            if field in attrs and isinstance(attrs[field], str):
+                attrs[field] = sanitize_html(attrs[field])
+        features = attrs.get("features")
+        if isinstance(features, list):
+            attrs["features"] = [sanitize_html(item) if isinstance(item, str) else item for item in features]
+        return attrs
 
     def to_representation(self, instance):
         data = super().to_representation(instance)
@@ -1643,12 +1722,27 @@ class ScheduleSerializer(serializers.ModelSerializer):
         return labels
 
     def validate(self, attrs):
-        class_ids = self.initial_data.get("classIds") if hasattr(self, "initial_data") else None
+        provided_class_ids = attrs.get("classIds") if "classIds" in attrs else None
         if self.instance is None:
-            if not class_ids:
+            if not provided_class_ids:
                 raise serializers.ValidationError({"classIds": "يجب اختيار فصل أو شعبة واحدة على الأقل"})
-        elif class_ids is not None and len(class_ids) == 0:
-            raise serializers.ValidationError({"classIds": "يجب اختيار فصل أو شعبة واحدة على الأقل"})
+            class_ids = provided_class_ids
+        else:
+            if provided_class_ids is not None and len(provided_class_ids) == 0:
+                raise serializers.ValidationError({"classIds": "يجب اختيار فصل أو شعبة واحدة على الأقل"})
+            class_ids = (
+                provided_class_ids
+                if provided_class_ids is not None
+                else list(self.instance.school_classes.values_list("id", flat=True))
+            )
+        if provided_class_ids:
+            unique_ids = {int(cid) for cid in provided_class_ids}
+            existing_ids = set(
+                SchoolClass.objects.filter(id__in=unique_ids).values_list("id", flat=True)
+            )
+            if existing_ids != unique_ids:
+                raise serializers.ValidationError({"classIds": "بعض الفصول المحددة غير موجودة"})
+
         entries = attrs.get("entries")
         if entries is not None and len(entries) == 0:
             raise serializers.ValidationError({"entries": "يجب إضافة صف واحد على الأقل في الجدول"})
@@ -1673,22 +1767,34 @@ class ScheduleSerializer(serializers.ModelSerializer):
             if class_conflict:
                 raise serializers.ValidationError({"classIds": class_conflict})
 
-        if schedule_type == "class" and entries is not None:
-            other_schedules = Schedule.objects.filter(
-                schedule_type="class",
-                is_published=True,
+        if schedule_type == "class":
+            effective_entries = (
+                entries
+                if entries is not None
+                else (list(self.instance.entries or []) if self.instance is not None else [])
             )
-            if operational_term is not None:
-                other_schedules = other_schedules.filter(academic_term=operational_term)
-            if self.instance is not None:
-                other_schedules = other_schedules.exclude(pk=self.instance.pk)
-            other_entries_lists = list(other_schedules.values_list("entries", flat=True))
-            teacher_conflict = validate_class_schedule_teacher_conflicts(
-                entries,
-                other_entries_lists=other_entries_lists,
+            should_check_teacher = (
+                self.instance is None
+                or entries is not None
+                or provided_class_ids is not None
+                or self.instance.schedule_type != "class"
             )
-            if teacher_conflict:
-                raise serializers.ValidationError({"entries": teacher_conflict})
+            if should_check_teacher and effective_entries:
+                other_schedules = Schedule.objects.filter(
+                    schedule_type="class",
+                    is_published=True,
+                )
+                if operational_term is not None:
+                    other_schedules = other_schedules.filter(academic_term=operational_term)
+                if self.instance is not None:
+                    other_schedules = other_schedules.exclude(pk=self.instance.pk)
+                other_entries_lists = list(other_schedules.values_list("entries", flat=True))
+                teacher_conflict = validate_class_schedule_teacher_conflicts(
+                    effective_entries,
+                    other_entries_lists=other_entries_lists,
+                )
+                if teacher_conflict:
+                    raise serializers.ValidationError({"entries": teacher_conflict})
 
         if entries is not None:
             attrs["entries"] = self._stringify_entries(entries)

@@ -59,8 +59,9 @@ class ApiRbacTests(APITestCase):
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.data['access']}")
-        return res.data["access"]
+        self.assertNotIn("access", res.data)
+        self.assertIn("ghazatna_access", res.cookies)
+        return None
 
     def test_unauthenticated_admin_is_401(self):
         res = self.client.get("/api/admin/students/")

@@ -11,6 +11,30 @@ class SectionSyncError(ValueError):
     pass
 
 
+def class_has_academic_data(school_class) -> bool:
+    """True when deleting this class would cascade-delete students' grades or content."""
+    from assignments.models import Homework, Quiz, SubjectAnnouncement, SubjectMaterial
+    from academics.models import (
+        ClassGradebook,
+        ClassSubjectAssignment,
+        Enrollment,
+        Student,
+        SubjectGradeScheme,
+    )
+
+    return bool(
+        Student.objects.filter(school_class=school_class).exists()
+        or Enrollment.objects.filter(school_class=school_class).exists()
+        or ClassGradebook.objects.filter(school_class=school_class).exists()
+        or SubjectGradeScheme.objects.filter(school_class=school_class).exists()
+        or ClassSubjectAssignment.objects.filter(school_class=school_class).exists()
+        or Homework.objects.filter(school_class=school_class).exists()
+        or Quiz.objects.filter(school_class=school_class).exists()
+        or SubjectAnnouncement.objects.filter(school_class=school_class).exists()
+        or SubjectMaterial.objects.filter(school_class=school_class).exists()
+    )
+
+
 def format_section_display(grade_name: str, section: str) -> str:
     section = (section or "").strip()
     grade_name = (grade_name or "").strip()
@@ -103,6 +127,10 @@ def sync_grade_sections(grade: Grade, section_names=None):
                     name=format_section_display(grade.name, label),
                 )
         for school_class in existing[len(names) :]:
+            if class_has_academic_data(school_class):
+                raise SectionSyncError(
+                    f"لا يمكن حذف الشعبة {school_class.name} لوجود طلاب أو بيانات مرتبطة بها"
+                )
             school_class.delete()
         return
 
@@ -112,6 +140,11 @@ def sync_grade_sections(grade: Grade, section_names=None):
     grade.save(update_fields=["sections_count"])
 
     if len(existing) > desired:
+        for school_class in existing[desired:]:
+            if class_has_academic_data(school_class):
+                raise SectionSyncError(
+                    f"لا يمكن حذف الشعبة {school_class.name} لوجود طلاب أو بيانات مرتبطة بها"
+                )
         for school_class in existing[desired:]:
             school_class.delete()
         existing = existing[:desired]

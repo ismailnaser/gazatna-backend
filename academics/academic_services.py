@@ -115,7 +115,7 @@ def _all_prior_terms_closed(term: AcademicTerm, ordered_terms) -> bool:
 
 
 @transaction.atomic
-def activate_due_academic_term(year: AcademicYear | None = None, *, reset_grades=True):
+def activate_due_academic_term(year: AcademicYear | None = None, *, reset_grades=False):
     """Promote the next open term to current when its start date has arrived."""
     year = year or get_active_academic_year()
     if not year:

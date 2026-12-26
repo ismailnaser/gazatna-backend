@@ -374,9 +374,7 @@ def _sync_grade_sections_count(grade_name: str):
     if not grade:
         return
     remaining = SchoolClass.objects.filter(grade_level=grade_name).count()
-    if remaining == 0:
-        grade.delete()
-    elif remaining != grade.sections_count:
+    if remaining != grade.sections_count:
         grade.sections_count = remaining
         grade.save(update_fields=["sections_count"])
 

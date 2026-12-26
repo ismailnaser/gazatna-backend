@@ -4,7 +4,7 @@ import re
 import uuid
 
 from django.db import transaction
-from django.db.models import Avg, Count, Max, Prefetch, Sum
+from django.db.models import Avg, Count, F, Max, Prefetch, Sum
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from rest_framework import serializers, status, viewsets
@@ -156,11 +156,30 @@ class AdminFeePlanViewSet(viewsets.ModelViewSet):
         plan = serializer.save()
         apply_plan_to_students(plan)
 
+    def destroy(self, request, *args, **kwargs):
+        plan = self.get_object()
+        has_unpaid = StudentFeeBalance.objects.filter(
+            fee_plan=plan, total__gt=0, paid__lt=F("total")
+        ).exists()
+        if has_unpaid:
+            return Response(
+                {
+                    "detail": (
+                        "لا يمكن حذف خطة رسوم مرتبطة بطلاب عليهم مبالغ غير مدفوعة. "
+                        "عطّل الخطة بدلاً من حذفها للحفاظ على استمرار المطالبة بالرسوم."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        StudentFeeBalance.objects.filter(fee_plan=plan).update(fee_plan=None)
+        return super().destroy(request, *args, **kwargs)
+
 
 
 class AdminFinanceViewSet(viewsets.ModelViewSet):
     permission_classes = [AdminScopePermission("finance")]
     serializer_class = PaymentNoticeSerializer
+    http_method_names = ["get", "patch", "delete", "head", "options"]
     queryset = PaymentNotice.objects.select_related("student").all()
 
     def get_serializer_class(self):
@@ -426,7 +445,7 @@ class AdminBlockedStudentsView(CachedAPIViewMixin, APIView):
                 plans_by_grade=plans_by_grade,
                 detail=True,
             )
-            if not status.get("blocked"):
+            if not status.get("blocked") or status.get("blockReason") != "fees":
                 continue
             balance = getattr(student, "fee_balance", None)
             current = status.get("currentInstallment") or {}

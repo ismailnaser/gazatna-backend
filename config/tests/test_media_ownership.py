@@ -111,7 +111,7 @@ class ProtectedMediaViewTests(APITestCase):
             format="json",
         )
         self.assertEqual(res.status_code, 200, res.data)
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {res.data['access']}")
+        self.assertIn("ghazatna_access", res.cookies)
 
     def test_owner_parent_can_fetch_document(self):
         self._login("view_parent_a")

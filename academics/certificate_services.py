@@ -505,24 +505,58 @@ def serialize_parent_certificates(student, config: CertificateConfig | None):
 
 @transaction.atomic
 def update_certificate_config(year, payload):
+    from decimal import Decimal, InvalidOperation
+
+    from config.html_sanitize import sanitize_html
+
     config = get_or_create_certificate_config(year)
-    mapping = {
-        "issuanceScope": "issuance_scope",
-        "honorsEnabled": "honors_enabled",
-        "honorsMinAverage": "honors_min_average",
-        "honorsTitle": "honors_title",
-        "honorsMessage": "honors_message",
-        "certificateTitle": "certificate_title",
-    }
-    for key, field in mapping.items():
+
+    if "issuanceScope" in payload:
+        scope = str(payload.get("issuanceScope") or "").strip()
+        if scope not in (CertificateConfig.SCOPE_TERM, CertificateConfig.SCOPE_YEAR):
+            raise serializers.ValidationError({"issuanceScope": "نطاق إصدار الشهادة غير صالح"})
+        config.issuance_scope = scope
+
+    if "honorsEnabled" in payload:
+        raw = payload.get("honorsEnabled")
+        if isinstance(raw, bool):
+            config.honors_enabled = raw
+        elif str(raw).strip().lower() in ("1", "true", "yes"):
+            config.honors_enabled = True
+        elif str(raw).strip().lower() in ("0", "false", "no"):
+            config.honors_enabled = False
+        else:
+            raise serializers.ValidationError({"honorsEnabled": "قيمة غير صالحة"})
+
+    if "honorsMinAverage" in payload:
+        try:
+            value = Decimal(str(payload.get("honorsMinAverage")))
+        except (InvalidOperation, TypeError, ValueError):
+            raise serializers.ValidationError({"honorsMinAverage": "أدخل معدلاً رقمياً صالحاً"})
+        if value < 0 or value > 100:
+            raise serializers.ValidationError({"honorsMinAverage": "المعدل يجب أن يكون بين 0 و 100"})
+        config.honors_min_average = value.quantize(Decimal("0.01"))
+
+    for key, field, max_len in (
+        ("honorsTitle", "honors_title", 120),
+        ("honorsMessage", "honors_message", 2000),
+        ("certificateTitle", "certificate_title", 120),
+    ):
         if key in payload:
-            setattr(config, field, payload[key])
+            text = sanitize_html(str(payload.get(key) or "")).strip()
+            if not text:
+                raise serializers.ValidationError({key: "هذا الحقل مطلوب"})
+            if len(text) > max_len:
+                raise serializers.ValidationError({key: f"الحد الأقصى {max_len} حرفاً"})
+            setattr(config, field, text)
 
     if "publishedTermId" in payload:
-        term_id = payload.get("publishedTermId")
+        term_id = str(payload.get("publishedTermId") or "").strip()
         if term_id:
             from academics.models import AcademicTerm
 
+            if not term_id.isdigit():
+                raise serializers.ValidationError({"publishedTermId": "الفصل غير صالح"})
             term = AcademicTerm.objects.filter(id=term_id, academic_year=year).first()
             if not term:
                 raise serializers.ValidationError({"publishedTermId": "الفصل غير صالح"})

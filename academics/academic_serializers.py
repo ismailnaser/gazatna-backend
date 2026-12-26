@@ -1,3 +1,4 @@
+from django.db import transaction
 from rest_framework import serializers
 
 from academics.academic_services import serialize_academic_year, serialize_promotion_policy
@@ -106,18 +107,26 @@ class AcademicYearWriteSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"name": "اسم السنة الدراسية مطلوب"})
         return attrs
 
+    @transaction.atomic
     def create(self, validated_data):
         terms_data = validated_data.pop("terms", None)
+        if validated_data.get("is_active"):
+            AcademicYear.objects.update(is_active=False, status=AcademicYear.STATUS_ARCHIVED)
         year = AcademicYear.objects.create(**validated_data)
         if terms_data:
             self._sync_terms(year, terms_data)
         return year
 
+    @transaction.atomic
     def update(self, instance, validated_data):
         terms_data = validated_data.pop("terms", None)
         for key, value in validated_data.items():
             setattr(instance, key, value)
         instance.save()
+        if instance.is_active:
+            AcademicYear.objects.exclude(id=instance.id).update(
+                is_active=False, status=AcademicYear.STATUS_ARCHIVED
+            )
         if terms_data is not None:
             self._sync_terms(instance, terms_data)
         return instance
@@ -138,6 +147,14 @@ class AcademicYearWriteSerializer(serializers.ModelSerializer):
             if term_id.isdigit():
                 term = AcademicTerm.objects.filter(id=term_id, academic_year=year).first()
                 if term:
+                    if term.is_closed:
+                        unchanged = all(getattr(term, key) == value for key, value in payload.items())
+                        if not unchanged:
+                            raise serializers.ValidationError(
+                                {"terms": f"لا يمكن تعديل الفصل المُغلق «{term.name}»"}
+                            )
+                        kept_ids.append(term.id)
+                        continue
                     for key, value in payload.items():
                         setattr(term, key, value)
                     term.save()
@@ -146,6 +163,11 @@ class AcademicYearWriteSerializer(serializers.ModelSerializer):
             term = AcademicTerm.objects.create(academic_year=year, **payload)
             kept_ids.append(term.id)
 
+        closed_removed = AcademicTerm.objects.filter(
+            academic_year=year, is_closed=True
+        ).exclude(id__in=kept_ids)
+        if closed_removed.exists():
+            raise serializers.ValidationError({"terms": "لا يمكن حذف فصل دراسي مُغلق"})
         AcademicTerm.objects.filter(academic_year=year).exclude(id__in=kept_ids).delete()
 
         current = next((item for item in terms_data if item.get("isCurrent")), None)

@@ -1,7 +1,10 @@
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 
 from accounts.models import User
 from accounts.roles import ADMIN_ROLES, SUPER_ADMIN_ROLE
+from accounts.utils import revoke_user_tokens
 
 
 class UserSerializer(serializers.ModelSerializer):
@@ -53,7 +56,13 @@ class UserCreateSerializer(serializers.ModelSerializer):
             if not attrs.get("username"):
                 raise serializers.ValidationError({"username": "اسم المستخدم مطلوب"})
             if not attrs.get("role"):
-                attrs["role"] = SUPER_ADMIN_ROLE
+                raise serializers.ValidationError({"role": "يجب اختيار دور إداري صالح"})
+        password = attrs.get("password")
+        if password:
+            try:
+                validate_password(password, self.instance)
+            except DjangoValidationError as exc:
+                raise serializers.ValidationError({"password": list(exc.messages)})
         return attrs
 
     def create(self, validated_data):
@@ -80,6 +89,9 @@ class UserCreateSerializer(serializers.ModelSerializer):
         password = validated_data.pop("password", None)
         if "email" in validated_data:
             validated_data["email"] = validated_data["email"].lower()
+        revoke_sessions = False
+        previous_status = instance.status
+        previous_role = instance.role
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
         if name:
@@ -88,7 +100,12 @@ class UserCreateSerializer(serializers.ModelSerializer):
             instance.username = username.strip()
         if password:
             instance.set_password(password)
+            revoke_sessions = True
+        if instance.status != previous_status or instance.role != previous_role:
+            revoke_sessions = True
         instance.save()
+        if revoke_sessions:
+            revoke_user_tokens(instance)
         return instance
 
     def to_representation(self, instance):

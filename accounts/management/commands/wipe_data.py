@@ -1,4 +1,4 @@
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 
 from academics.models import (
@@ -117,12 +117,10 @@ class Command(BaseCommand):
             return
 
         if not options["yes"]:
-            self.stdout.write(
-                self.style.WARNING(
-                    f'سيتم مسح كل البيانات مع الإبقاء على حساب "{KEEP_USERNAME}" فقط.'
-                )
+            raise CommandError(
+                f'سيتم مسح كل البيانات مع الإبقاء على حساب "{KEEP_USERNAME}" فقط. '
+                "نفّذ مع --yes للتأكيد."
             )
-            self.stdout.write('نفّذ مع --yes للتأكيد.')
 
         with transaction.atomic():
             total_deleted = 0

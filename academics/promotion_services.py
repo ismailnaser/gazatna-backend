@@ -14,6 +14,7 @@ from academics.models import (
     AcademicTerm,
     AcademicYear,
     CertificateConfig,
+    Enrollment,
     Grade,
     PromotionPolicy,
     Student,
@@ -260,6 +261,7 @@ def execute_year_end(year: AcademicYear, user, decisions=None, publish_certs=Tru
 
     if not year.is_active:
         raise serializers.ValidationError({"detail": "يمكن تنفيذ نهاية السنة للسنة النشطة فقط"})
+    year = AcademicYear.objects.select_for_update().get(pk=year.pk)
 
     current_term = get_term_for_year(year)
     if not current_term or not is_last_term(current_term, year):
@@ -304,12 +306,29 @@ def execute_year_end(year: AcademicYear, user, decisions=None, publish_certs=Tru
         for student in Student.objects.select_related("school_class").filter(id__in=student_ids)
     }
 
+    next_year = (
+        AcademicYear.objects.filter(start_date__gt=year.end_date).order_by("start_date").first()
+    )
+
     with mute_model_events():
         for row in preview["students"]:
             student = students_by_id.get(str(row["studentId"]))
             if student is None:
                 continue
+            old_class_id = student.school_class_id
+            if old_class_id:
+                Enrollment.objects.get_or_create(
+                    student=student,
+                    school_class_id=old_class_id,
+                    academic_year=year.name,
+                )
             outcome = _apply_student_action(student, row["finalAction"])
+            if outcome == "promote" and next_year and student.school_class_id:
+                Enrollment.objects.get_or_create(
+                    student=student,
+                    school_class_id=student.school_class_id,
+                    academic_year=next_year.name,
+                )
             outcome_counts[outcome] = outcome_counts.get(outcome, 0) + 1
             executed_rows.append({**row, "executedAction": outcome})
 

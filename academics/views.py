@@ -166,18 +166,36 @@ class AdminStudentViewSet(viewsets.ModelViewSet):
             validate_uploaded_file(uploaded)
             StudentDocument.objects.create(student=student, name=name, file=uploaded)
 
+    @transaction.atomic
     def perform_create(self, serializer):
         student = serializer.save()
         self._save_documents(student, self.request)
         StudentFeeBalance.objects.get_or_create(student=student, defaults={"total": 0, "paid": 0})
         apply_plan_to_student(student)
 
+    @transaction.atomic
     def perform_update(self, serializer):
         student = serializer.save()
         self._save_documents(student, self.request)
         apply_plan_to_student(student)
 
+    @transaction.atomic
     def perform_destroy(self, instance):
+        from assignments.models import QuizAnswerAttachment
+        from finance.models import PaymentNotice
+
+        for sub in instance.homework_submissions.all():
+            if sub.attachment:
+                sub.attachment.delete(save=False)
+        for attachment in QuizAnswerAttachment.objects.filter(submission__student=instance):
+            if attachment.file:
+                attachment.file.delete(save=False)
+        for notice in PaymentNotice.objects.filter(student=instance):
+            if notice.receipt:
+                notice.receipt.delete(save=False)
+        for doc in instance.uploaded_documents.all():
+            if doc.file:
+                doc.file.delete(save=False)
         parent = instance.parent
         instance.delete()
         if parent:
@@ -220,8 +238,16 @@ class AdminStudentViewSet(viewsets.ModelViewSet):
                 doc.name = cleaned
         new_file = request.FILES.get("file")
         if new_file:
+            from assignments.attachment_utils import validate_uploaded_file
+
+            validate_uploaded_file(new_file)
+            old_file = doc.file if doc.file else None
             doc.file = new_file
-        doc.save()
+            doc.save()
+            if old_file and old_file.name != doc.file.name:
+                old_file.delete(save=False)
+        else:
+            doc.save()
         return Response(self._serialize_document(doc, request))
 
     @action(detail=True, methods=["post"], url_path="reset-password")
@@ -232,6 +258,9 @@ class AdminStudentViewSet(viewsets.ModelViewSet):
         new_password = generate_secure_password()
         student.parent.set_password(new_password)
         student.parent.save(update_fields=["password"])
+        from accounts.utils import revoke_user_tokens
+
+        revoke_user_tokens(student.parent)
         return Response(
             {
                 "studentId": str(student.id),
@@ -244,9 +273,16 @@ class AdminStudentViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"], url_path="fee-access")
     def fee_access(self, request, pk=None):
         student = self.get_object()
-        days = int(request.data.get("days", request.data.get("hours", 24)))
-        if "hours" in request.data and "days" not in request.data:
-            days = max(1, round(int(request.data.get("hours", 24)) / 24))
+        try:
+            if "hours" in request.data and "days" not in request.data:
+                hours = int(request.data.get("hours", 24))
+                days = max(1, round(hours / 24))
+            else:
+                days = int(request.data.get("days", 24))
+        except (TypeError, ValueError):
+            return Response({"detail": "المدة غير صالحة"}, status=status.HTTP_400_BAD_REQUEST)
+        if days < 1 or days > 3650:
+            return Response({"detail": "المدة غير صالحة"}, status=status.HTTP_400_BAD_REQUEST)
         balance, _ = StudentFeeBalance.objects.get_or_create(student=student)
         balance.access_override_until = timezone.now() + timedelta(days=days)
         balance.save(update_fields=["access_override_until"])
@@ -347,6 +383,12 @@ class AdminClassViewSet(viewsets.ModelViewSet):
         )
 
     def perform_destroy(self, instance):
+        from academics.services import class_has_academic_data
+
+        if class_has_academic_data(instance):
+            raise ValidationError(
+                {"detail": "لا يمكن حذف الفصل لوجود طلاب أو درجات أو محتوى مرتبط به"}
+            )
         grade_level = instance.grade_level
         instance.delete()
         _sync_grade_sections_count(grade_level)
@@ -368,22 +410,30 @@ class AdminGradeViewSet(viewsets.ModelViewSet):
             queryset = Grade.objects.select_related("promotion_policy").order_by("sort_order", "id")
             return Response(GradeSerializer(queryset, many=True).data)
 
+    @transaction.atomic
     def perform_create(self, serializer):
         from academics.academic_services import get_promotion_policy_for_grade
-        from academics.services import sync_grade_sections
+        from academics.services import SectionSyncError, sync_grade_sections
 
         section_names = serializer.validated_data.pop("sectionNames", None)
         max_order = Grade.objects.aggregate(Max("sort_order"))["sort_order__max"] or 0
         grade = serializer.save(sort_order=max_order + 1)
-        sync_grade_sections(grade, section_names)
+        try:
+            sync_grade_sections(grade, section_names)
+        except SectionSyncError as exc:
+            raise ValidationError({"detail": str(exc)})
         get_promotion_policy_for_grade(grade)
 
+    @transaction.atomic
     def perform_update(self, serializer):
-        from academics.services import sync_grade_sections
+        from academics.services import SectionSyncError, sync_grade_sections
 
         section_names = serializer.validated_data.pop("sectionNames", None)
         grade = serializer.save()
-        sync_grade_sections(grade, section_names)
+        try:
+            sync_grade_sections(grade, section_names)
+        except SectionSyncError as exc:
+            raise ValidationError({"detail": str(exc)})
 
     @action(detail=True, methods=["patch"], url_path="promotion-policy")
     def update_promotion_policy(self, request, pk=None):
@@ -431,7 +481,15 @@ class AdminGradeViewSet(viewsets.ModelViewSet):
         return Response(GradeSerializer(ordered, many=True).data)
 
     def destroy(self, request, *args, **kwargs):
+        from academics.services import class_has_academic_data
+
         grade = self.get_object()
+        classes = list(SchoolClass.objects.filter(grade_level=grade.name))
+        if any(class_has_academic_data(school_class) for school_class in classes):
+            return Response(
+                {"detail": "لا يمكن حذف الصف لوجود شعب تحتوي على طلاب أو درجات أو محتوى مرتبط"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         SchoolClass.objects.filter(grade_level=grade.name).delete()
         return super().destroy(request, *args, **kwargs)
 
@@ -659,7 +717,7 @@ class AdminAnalyticsView(CachedAPIViewMixin, APIView):
             out["pendingPayments"] = pending_count
             return out
 
-        if want_students:
+        if want_students and can_students:
             enrollment = student_enrollment_analytics()
             term = get_current_academic_term()
             out["academicYear"] = enrollment.get("academicYear")
@@ -678,7 +736,7 @@ class AdminAnalyticsView(CachedAPIViewMixin, APIView):
             out["yearlyStudentsChart"] = (
                 enrollment["yearlyStudentsChart"] if can_students else []
             )
-        elif want_meta:
+        elif want_meta or want_students:
             from academics.academic_services import get_active_academic_year
 
             year = get_active_academic_year()
@@ -1122,25 +1180,29 @@ class TeacherClassDetailView(APIView):
             ).values_list("id", flat=True)
         )
 
+        cleaned = []
+        for entry in entries:
+            student_id = entry.get("studentId") or entry.get("id")
+            if student_id is None:
+                continue
+            if str(student_id) not in allowed_ids:
+                return Response(
+                    {"detail": f"الطالب {student_id} لا ينتمي لهذا الصف"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            score, score_err = _parse_gradebook_score(entry.get("grade"))
+            if score_err:
+                return score_err
+            cleaned.append((student_id, score, entry.get("note", "")))
+
         with transaction.atomic():
-            for entry in entries:
-                student_id = entry.get("studentId") or entry.get("id")
-                if student_id is None:
-                    continue
-                if str(student_id) not in allowed_ids:
-                    return Response(
-                        {"detail": f"الطالب {student_id} لا ينتمي لهذا الصف"},
-                        status=status.HTTP_400_BAD_REQUEST,
-                    )
-                score, score_err = _parse_gradebook_score(entry.get("grade"))
-                if score_err:
-                    return score_err
+            for student_id, score, note in cleaned:
                 ClassGradebook.objects.update_or_create(
                     student_id=student_id,
                     school_class_id=class_id,
                     defaults={
                         "score": score,
-                        "note": entry.get("note", ""),
+                        "note": note,
                         "teacher": teacher,
                     },
                 )
@@ -1201,7 +1263,6 @@ class TeacherGradeSchemeView(APIView):
 
     def get(self, request):
         from academics.grade_scheme_services import (
-            ensure_teacher_schemes_for_classes,
             get_grade_scheme_template,
             pick_representative_scheme,
             serialize_entries_for_classes,
@@ -1237,9 +1298,8 @@ class TeacherGradeSchemeView(APIView):
         template = get_grade_scheme_template()
 
         schemes = []
-        if subject and template:
-            schemes = ensure_teacher_schemes_for_classes(teacher, school_classes, subject, template)
-        elif subject:
+        if subject:
+            # Read-only: missing schemes are provisioned on first PATCH, never in GET.
             academic_term = require_current_academic_term()
             class_ids_int = [school_class.id for school_class in school_classes]
             found = {
@@ -1700,7 +1760,12 @@ class AdminAcademicYearViewSet(viewsets.ModelViewSet):
         year = self.get_object()
         config = get_or_create_certificate_config(year)
         if request.method == "PATCH":
-            config = update_certificate_config(year, request.data)
+            from rest_framework.exceptions import ValidationError as DRFValidationError
+
+            try:
+                config = update_certificate_config(year, request.data)
+            except serializers.ValidationError as exc:
+                raise DRFValidationError(exc.detail)
         return Response(serialize_certificate_config(config))
 
     @action(detail=True, methods=["post"], url_path="publish-certificates")
@@ -1828,7 +1893,12 @@ class TeacherArchiveTermClassesView(APIView):
         term = AcademicTerm.objects.select_related("academic_year").filter(id=term_id).first()
         if not term:
             return Response({"detail": "الفصل غير موجود"}, status=status.HTTP_404_NOT_FOUND)
-        return Response(serialize_teacher_archive_term_classes(teacher, term))
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        try:
+            return Response(serialize_teacher_archive_term_classes(teacher, term))
+        except serializers.ValidationError as exc:
+            raise DRFValidationError(exc.detail)
 
 
 
@@ -1846,6 +1916,11 @@ class TeacherArchiveClassGradesView(APIView):
         if not term or not school_class:
             return Response({"detail": "العنصر غير موجود"}, status=status.HTTP_404_NOT_FOUND)
         subject = str(request.query_params.get("subject") or "").strip() or None
-        return Response(
-            serialize_teacher_archive_class_grades(teacher, term, school_class, subject=subject)
-        )
+        from rest_framework.exceptions import ValidationError as DRFValidationError
+
+        try:
+            return Response(
+                serialize_teacher_archive_class_grades(teacher, term, school_class, subject=subject)
+            )
+        except serializers.ValidationError as exc:
+            raise DRFValidationError(exc.detail)

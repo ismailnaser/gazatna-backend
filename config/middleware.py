@@ -2,10 +2,11 @@ import re
 from urllib.parse import unquote, urlparse
 
 from django.conf import settings
-from django.http import HttpResponse, JsonResponse
+from django.http import HttpResponse, HttpResponseBadRequest, JsonResponse
 
 from accounts.auth_cookies import ACCESS_COOKIE, REFRESH_COOKIE
 from config.throttle_cache import bump_counter
+from config.throttling import get_client_ip
 
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 _LOCAL_ORIGINS = (
@@ -15,30 +16,24 @@ _LOCAL_ORIGINS = (
     "http://127.0.0.1:3001",
 )
 _PRIVATE_LAN_ORIGIN = re.compile(r"^https?://(?:\d{1,3}\.){3}\d{1,3}(:\d+)?$", re.I)
+_ENCODED_SEPARATOR = re.compile(r"%(?:2f|5c|00)", re.I)
+
+
+def _is_api_path(path: str) -> bool:
+    return path == "/api" or path.startswith("/api/")
 
 
 def _allowed_origins() -> set[str]:
-    origins = {o.rstrip("/") for o in _LOCAL_ORIGINS}
-    origins.update({"https://gzs.edu.ps", "https://www.gzs.edu.ps"})
+    # Trust only explicitly configured origins (never request/forwarded headers).
+    origins: set[str] = set()
+    if settings.DEBUG:
+        origins.update(_LOCAL_ORIGINS)
     for attr in ("CSRF_TRUSTED_ORIGINS", "CORS_ALLOWED_ORIGINS"):
         for raw in getattr(settings, attr, None) or []:
             value = str(raw).strip().rstrip("/")
             if value:
                 origins.add(value)
     return origins
-
-
-def _request_origin(request) -> str:
-    proto = (
-        (request.META.get("HTTP_X_FORWARDED_PROTO") or "")
-        .split(",")[0]
-        .strip()
-        or ("https" if request.is_secure() else "http")
-    )
-    host = (request.get_host() or "").split(",")[0].strip()
-    if not host:
-        return ""
-    return f"{proto}://{host}".rstrip("/")
 
 
 def _origin_of(url: str) -> str:
@@ -48,23 +43,13 @@ def _origin_of(url: str) -> str:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
-def _forwarded_frontend_origin(request) -> str:
-    """Public host the browser used (Next.js sets X-Forwarded-Host)."""
-    forwarded = (request.META.get("HTTP_X_FORWARDED_HOST") or "").split(",")[0].strip()
-    if not forwarded:
-        return ""
-    proto = (request.META.get("HTTP_X_FORWARDED_PROTO") or "").split(",")[0].strip().lower()
-    if not proto:
-        proto = "https" if request.is_secure() else "http"
-    return f"{proto}://{forwarded}".rstrip("/")
-
-
 class DecodePathInfoMiddleware:
     """Decode percent-encoded PATH_INFO left raw by the WSGI server.
 
     LiteSpeed/Passenger on cPanel forwards PATH_INFO percent-encoded, so URL
     kwargs (e.g. Arabic subject names) arrive as %D8%B9... and never match
     stored values. WSGI servers that decode themselves are unaffected.
+    Encoded path separators/NUL are rejected instead of silently decoded.
     """
 
     def __init__(self, get_response):
@@ -72,6 +57,8 @@ class DecodePathInfoMiddleware:
 
     def __call__(self, request):
         path_info = request.path_info or ""
+        if _ENCODED_SEPARATOR.search(path_info):
+            return HttpResponseBadRequest("مسار غير صالح", content_type="text/plain; charset=utf-8")
         if "%" in path_info:
             decoded = unquote(path_info)
             if decoded != path_info:
@@ -93,7 +80,7 @@ class CookieAuthOriginMiddleware:
             return self.get_response(request)
 
         path = request.path_info or ""
-        if not path.startswith("/api"):
+        if not _is_api_path(path):
             return self.get_response(request)
 
         auth = request.META.get("HTTP_AUTHORIZATION") or ""
@@ -103,22 +90,19 @@ class CookieAuthOriginMiddleware:
         if ACCESS_COOKIE not in request.COOKIES and REFRESH_COOKIE not in request.COOKIES:
             return self.get_response(request)
 
+        # Only same-origin is trusted blindly; "same-site" is rejected because
+        # cookies are scoped to the parent domain and sibling subdomains share
+        # its site.
         sec_fetch_site = (request.META.get("HTTP_SEC_FETCH_SITE") or "").lower()
-        if sec_fetch_site in ("same-origin", "same-site"):
+        if sec_fetch_site == "same-origin":
             return self.get_response(request)
 
         origin = (request.META.get("HTTP_ORIGIN") or "").rstrip("/")
         referer = _origin_of(request.META.get("HTTP_REFERER") or "")
         allowed = _allowed_origins()
-        req_origin = _request_origin(request)
-        frontend_origin = _forwarded_frontend_origin(request)
-        if frontend_origin and (origin == frontend_origin or referer == frontend_origin):
+        if origin and origin in allowed:
             return self.get_response(request)
-        if origin and origin == req_origin:
-            return self.get_response(request)
-        if referer and referer == req_origin:
-            return self.get_response(request)
-        if origin in allowed or referer in allowed:
+        if referer and referer in allowed:
             return self.get_response(request)
         if settings.DEBUG:
             if origin and _PRIVATE_LAN_ORIGIN.match(origin):
@@ -144,7 +128,7 @@ class ApiTrailingSlashMiddleware:
 
     def __call__(self, request):
         path = request.path_info or ""
-        if path.startswith("/api") and not path.endswith("/"):
+        if _is_api_path(path) and not path.endswith("/"):
             request.path_info = f"{path}/"
         return self.get_response(request)
 
@@ -167,11 +151,7 @@ class AdminLoginRateLimitMiddleware:
     def __call__(self, request):
         path = (request.path_info or "").rstrip("/")
         if request.method == "POST" and path.endswith("/admin/login"):
-            ip = (
-                (request.META.get("HTTP_X_FORWARDED_FOR") or "").split(",")[0].strip()
-                or request.META.get("REMOTE_ADDR")
-                or "unknown"
-            )
+            ip = get_client_ip(request)
             short_key = f"admin-login:m:{ip}"
             long_key = f"admin-login:h:{ip}"
             short_hits = bump_counter(short_key, self.SHORT_WINDOW)

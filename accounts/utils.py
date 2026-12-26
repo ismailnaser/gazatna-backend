@@ -35,6 +35,29 @@ def generate_five_digit_password() -> str:
     return generate_secure_password()
 
 
+def user_authentication_rule(user) -> bool:
+    """SimpleJWT rule: reject inactive custom status as well as is_active=False."""
+    if user is None:
+        return False
+    if not getattr(user, "is_active", True):
+        return False
+    return getattr(user, "status", "active") == "active"
+
+
+def revoke_user_tokens(user) -> int:
+    """Blacklist every outstanding refresh token for a user (password reset, etc.)."""
+    if user is None or not getattr(user, "pk", None):
+        return 0
+    from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
+
+    count = 0
+    for token in OutstandingToken.objects.filter(user=user):
+        _, created = BlacklistedToken.objects.get_or_create(token=token)
+        if created:
+            count += 1
+    return count
+
+
 def next_numeric_username() -> str:
     """Allocate next numeric username without loading all usernames into memory."""
     max_existing = (

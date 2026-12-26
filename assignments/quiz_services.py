@@ -155,9 +155,32 @@ def quiz_max_attempts(quiz):
 
 
 def quiz_attempt_count(quiz, student):
-    from assignments.models import QuizSubmission
+    from assignments.models import QuizAttempt, QuizSubmission
 
-    return QuizSubmission.objects.filter(quiz=quiz, student=student).count()
+    numbers = set(
+        QuizAttempt.objects.filter(quiz=quiz, student=student).values_list("attempt_number", flat=True)
+    )
+    numbers.update(
+        QuizSubmission.objects.filter(quiz=quiz, student=student).values_list("attempt_number", flat=True)
+    )
+    return len(numbers)
+
+
+QUIZ_SUBMIT_GRACE_SECONDS = 20
+
+
+def quiz_attempt_expires_at(quiz, started_at):
+    if not quiz.duration_minutes:
+        return None
+    return started_at + timedelta(minutes=int(quiz.duration_minutes))
+
+
+def quiz_attempt_is_expired(quiz, attempt, now=None):
+    expires_at = quiz_attempt_expires_at(quiz, attempt.started_at)
+    if not expires_at:
+        return False
+    now = now or timezone.now()
+    return now > expires_at + timedelta(seconds=QUIZ_SUBMIT_GRACE_SECONDS)
 
 
 def quiz_attempts_remaining(quiz, student):

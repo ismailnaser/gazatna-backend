@@ -4,14 +4,18 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+from django.conf import settings
 from rest_framework_simplejwt.settings import api_settings as jwt_settings
 
 ACCESS_COOKIE = "ghazatna_access"
 REFRESH_COOKIE = "ghazatna_refresh"
 PRESENT_COOKIE = "ghazatna_present"
+REMEMBER_COOKIE = "ghazatna_remember"
 
 
 def _cookie_secure(request) -> bool:
+    if not settings.DEBUG:
+        return True
     proto = (request.META.get("HTTP_X_FORWARDED_PROTO") or "").split(",")[0].strip()
     return bool(request.is_secure() or proto == "https")
 
@@ -64,19 +68,33 @@ def set_auth_cookies(response, request, access: str, refresh: str, remember: boo
         httponly=False,
         **common,
     )
+    # Server-side memory of "remember me" so refresh keeps session cookies for
+    # non-persistent logins instead of silently promoting them to 7-day cookies.
+    response.set_cookie(
+        REMEMBER_COOKIE,
+        "1" if remember else "0",
+        max_age=refresh_age,
+        httponly=True,
+        **common,
+    )
 
 
 def clear_auth_cookies(response, request) -> None:
     secure = _cookie_secure(request)
     domain = _cookie_domain(request)
-    for name in (ACCESS_COOKIE, REFRESH_COOKIE, PRESENT_COOKIE):
+    for name in (ACCESS_COOKIE, REFRESH_COOKIE, PRESENT_COOKIE, REMEMBER_COOKIE):
         response.delete_cookie(name, path="/", samesite="Lax")
         if domain:
             response.delete_cookie(name, path="/", domain=domain, samesite="Lax")
 
 
 def remember_from_request(request) -> bool:
-    raw = request.data.get("remember", True)
+    raw = request.data.get("remember", None)
+    if raw is None:
+        cookie = request.COOKIES.get(REMEMBER_COOKIE)
+        if cookie is not None:
+            return cookie != "0"
+        return True
     if isinstance(raw, bool):
         return raw
     return str(raw).strip().lower() not in ("0", "false", "no", "off")

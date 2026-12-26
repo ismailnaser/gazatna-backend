@@ -147,6 +147,7 @@ class TeacherHomeworkViewSet(viewsets.ModelViewSet):
     permission_classes = [IsTeacher]
     serializer_class = HomeworkSerializer
     parser_classes = [MultiPartParser, FormParser, JSONParser]
+    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
 
     def get_queryset(self):
         teacher = _teacher_for_user(self.request.user)
@@ -234,17 +235,14 @@ class TeacherHomeworkViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_201_CREATED,
             )
 
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        self.perform_create(serializer)
-        return Response(serializer.data, status=status.HTTP_201_CREATED)
+        return Response({"detail": "اختر فصلاً واحداً على الأقل"}, status=status.HTTP_400_BAD_REQUEST)
 
     def partial_update(self, request, *args, **kwargs):
         instance = self.get_object()
         data = request.data.copy()
         apply_group = str(data.get("applyToGroup", "false")).lower() in ("1", "true", "yes")
         targets = (
-            Homework.objects.filter(group_id=instance.group_id)
+            Homework.objects.filter(group_id=instance.group_id, teacher=instance.teacher)
             if apply_group and instance.group_id
             else Homework.objects.filter(id=instance.id)
         )
@@ -287,6 +285,9 @@ class TeacherHomeworkViewSet(viewsets.ModelViewSet):
             remove_attachments(instance, remove_ids, apply_to_group=apply_group)
 
         if sync_classes and class_ids and instance.group_id:
+            access_err = _validate_teacher_class_ids_response(instance.teacher, class_ids)
+            if access_err:
+                return access_err
             try:
                 self._sync_group_targets(instance, class_ids, patch_fields, file_items)
                 if "max_score" in patch_fields:
@@ -317,9 +318,9 @@ class TeacherHomeworkViewSet(viewsets.ModelViewSet):
     def _sync_group_targets(self, instance, class_ids, patch_fields, file_items):
         group_id = instance.group_id
         teacher = instance.teacher
-        existing_qs = Homework.objects.filter(group_id=group_id).select_related("school_class").prefetch_related(
-            "attachment_files"
-        )
+        existing_qs = Homework.objects.filter(group_id=group_id, teacher=teacher).select_related(
+            "school_class"
+        ).prefetch_related("attachment_files")
         existing_map = {str(hw.school_class_id): hw for hw in existing_qs}
         desired = {str(class_id) for class_id in class_ids}
 
@@ -366,7 +367,7 @@ class TeacherHomeworkViewSet(viewsets.ModelViewSet):
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
         if request.query_params.get("group") == "true" and instance.group_id:
-            Homework.objects.filter(group_id=instance.group_id).delete()
+            Homework.objects.filter(group_id=instance.group_id, teacher=instance.teacher).delete()
             return Response(status=status.HTTP_204_NO_CONTENT)
         return super().destroy(request, *args, **kwargs)
 
@@ -401,11 +402,10 @@ class TeacherHomeworkViewSet(viewsets.ModelViewSet):
         if "teacherNote" in request.data:
             submission.teacher_note = str(request.data.get("teacherNote", "")).strip()
         submission.max_score = homework.max_score
+        submission.save()
 
         if submission.score is not None:
             _publish_homework_grades(homework)
-
-        submission.save()
         return Response(
             HomeworkSubmissionSerializer(
                 submission,
@@ -562,6 +562,7 @@ class TeacherAlertReadView(APIView):
 class TeacherQuizViewSet(viewsets.ModelViewSet):
     permission_classes = [IsTeacher]
     serializer_class = QuizSerializer
+    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
 
     def get_queryset(self):
         teacher = _teacher_for_user(self.request.user)
@@ -632,7 +633,12 @@ class TeacherQuizViewSet(viewsets.ModelViewSet):
         if raw is None:
             return None
         if isinstance(raw, str):
-            return json.loads(raw)
+            try:
+                raw = json.loads(raw)
+            except (TypeError, ValueError):
+                raise ValueError("صيغة الأسئلة غير صالحة")
+        if not isinstance(raw, list) or not all(isinstance(item, dict) for item in raw):
+            raise ValueError("صيغة الأسئلة غير صالحة")
         return raw
 
     def _question_kwargs(self, q, order):
@@ -640,32 +646,66 @@ class TeacherQuizViewSet(viewsets.ModelViewSet):
         if correct_index in ("", None):
             correct_index = None
         else:
-            correct_index = int(correct_index)
+            try:
+                correct_index = int(correct_index)
+            except (TypeError, ValueError):
+                raise ValueError("فهرس الإجابة الصحيحة غير صالح")
         try:
             points = Decimal(str(q.get("points", 1)))
         except Exception:
             points = Decimal("1")
         if points <= 0:
             points = Decimal("1")
+        options = q.get("options", [])
+        pairs = q.get("pairs", [])
+        if not isinstance(options, list) or not isinstance(pairs, list):
+            raise ValueError("صيغة خيارات السؤال غير صالحة")
         return {
             "prompt": str(q.get("prompt", "")).strip(),
             "question_type": q.get("questionType", q.get("question_type", "choice")),
-            "options": q.get("options", []),
+            "options": options,
             "correct_index": correct_index,
             "correct_text": str(q.get("correctText", q.get("correct_text", ""))).strip(),
-            "pairs": q.get("pairs", []),
+            "pairs": pairs,
             "points": points,
             "order": order,
         }
 
     def _save_questions(self, quiz, questions_data):
-        quiz.questions.all().delete()
-        for i, q in enumerate(questions_data):
-            QuizQuestion.objects.create(quiz=quiz, **self._question_kwargs(q, i))
+        from django.db import transaction
+
         from assignments.quiz_services import quiz_max_score
 
-        quiz.max_score = quiz_max_score(quiz.questions.all())
-        quiz.save(update_fields=["max_score"])
+        with transaction.atomic():
+            existing = list(quiz.questions.order_by("order", "id"))
+            has_submissions = quiz.submissions.exists()
+            if has_submissions:
+                if len(existing) != len(questions_data):
+                    raise ValueError("لا يمكن تغيير عدد الأسئلة بعد وجود تسليمات")
+                for old, raw in zip(existing, questions_data):
+                    kwargs = self._question_kwargs(raw, old.order)
+                    if kwargs["question_type"] != old.question_type:
+                        raise ValueError("لا يمكن تغيير نوع السؤال بعد وجود تسليمات")
+                    for attr, value in kwargs.items():
+                        setattr(old, attr, value)
+                    old.save()
+            else:
+                # Update in place by position so existing ids (and any stored
+                # answer/manual-score references) stay stable.
+                for index, raw in enumerate(questions_data):
+                    kwargs = self._question_kwargs(raw, index)
+                    if index < len(existing):
+                        old = existing[index]
+                        for attr, value in kwargs.items():
+                            setattr(old, attr, value)
+                        old.save()
+                    else:
+                        QuizQuestion.objects.create(quiz=quiz, **kwargs)
+                for surplus in existing[len(questions_data):]:
+                    surplus.delete()
+
+            quiz.max_score = quiz_max_score(quiz.questions.all())
+            quiz.save(update_fields=["max_score"])
 
     def _copy_questions(self, source_quiz, target_quiz):
         for q in source_quiz.questions.all():
@@ -693,7 +733,10 @@ class TeacherQuizViewSet(viewsets.ModelViewSet):
         class_ids = _parse_class_ids(request.data)
 
         fields = self._quiz_defaults(request)
-        questions_data = self._parse_questions(request) or []
+        try:
+            questions_data = self._parse_questions(request) or []
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         if not fields["title"] or not fields["due_date"] or not fields["start_at"]:
             return Response(
                 {"detail": "يرجى تعبئة العنوان وموعد البدء وموعد الانتهاء"},
@@ -706,32 +749,33 @@ class TeacherQuizViewSet(viewsets.ModelViewSet):
                 return access_err
             batch_group_id = uuid.uuid4()
             created = []
-            for class_id in class_ids:
-                quiz = Quiz.objects.create(
-                    school_class_id=class_id,
-                    teacher=teacher,
-                    group_id=batch_group_id,
-                    academic_term=_operational_term(),
-                    **fields,
-                )
-                self._save_questions(quiz, questions_data)
-                created.append(quiz)
+            try:
+                with transaction.atomic():
+                    for class_id in class_ids:
+                        quiz = Quiz.objects.create(
+                            school_class_id=class_id,
+                            teacher=teacher,
+                            group_id=batch_group_id,
+                            academic_term=_operational_term(),
+                            **fields,
+                        )
+                        self._save_questions(quiz, questions_data)
+                        created.append(quiz)
+            except ValueError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
             return Response(
                 QuizSerializer(created, many=True, context={"request": request}).data,
                 status=status.HTTP_201_CREATED,
             )
 
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        self.perform_create(serializer)
-        return Response(serializer.data, status=status.HTTP_201_CREATED)
+        return Response({"detail": "اختر فصلاً واحداً على الأقل"}, status=status.HTTP_400_BAD_REQUEST)
 
     def partial_update(self, request, *args, **kwargs):
         instance = self.get_object()
         data = request.data.copy()
         apply_group = str(data.get("applyToGroup", "false")).lower() in ("1", "true", "yes")
         targets = (
-            Quiz.objects.filter(group_id=instance.group_id)
+            Quiz.objects.filter(group_id=instance.group_id, teacher=instance.teacher)
             if apply_group and instance.group_id
             else Quiz.objects.filter(id=instance.id)
         )
@@ -782,22 +826,36 @@ class TeacherQuizViewSet(viewsets.ModelViewSet):
             if max_score >= 0:
                 patch_fields["max_score"] = max_score
 
-        questions_data = self._parse_questions(request)
+        try:
+            questions_data = self._parse_questions(request)
+            if questions_data is not None:
+                for q in questions_data:
+                    self._question_kwargs(q, 0)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         class_ids = _parse_class_ids(request.data)
         sync_classes = str(data.get("syncClasses", "false")).lower() in ("1", "true", "yes")
 
         if sync_classes and class_ids and instance.group_id:
+            access_err = _validate_teacher_class_ids_response(instance.teacher, class_ids)
+            if access_err:
+                return access_err
             try:
-                self._sync_group_targets(instance, class_ids, patch_fields, questions_data)
+                with transaction.atomic():
+                    self._sync_group_targets(instance, class_ids, patch_fields, questions_data)
             except ValueError as exc:
                 return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         else:
-            for quiz in targets:
-                for attr, value in patch_fields.items():
-                    setattr(quiz, attr, value)
-                quiz.save()
-                if questions_data is not None:
-                    self._save_questions(quiz, questions_data)
+            try:
+                with transaction.atomic():
+                    for quiz in targets:
+                        for attr, value in patch_fields.items():
+                            setattr(quiz, attr, value)
+                        quiz.save()
+                        if questions_data is not None:
+                            self._save_questions(quiz, questions_data)
+            except ValueError as exc:
+                return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         instance.refresh_from_db()
         return Response(QuizSerializer(instance, context={"request": request}).data)
@@ -805,9 +863,9 @@ class TeacherQuizViewSet(viewsets.ModelViewSet):
     def _sync_group_targets(self, instance, class_ids, patch_fields, questions_data):
         group_id = instance.group_id
         teacher = instance.teacher
-        existing_qs = Quiz.objects.filter(group_id=group_id).select_related("school_class").prefetch_related(
-            "questions"
-        )
+        existing_qs = Quiz.objects.filter(group_id=group_id, teacher=teacher).select_related(
+            "school_class"
+        ).prefetch_related("questions")
         existing_map = {str(quiz.school_class_id): quiz for quiz in existing_qs}
         desired = {str(class_id) for class_id in class_ids}
 
@@ -991,7 +1049,7 @@ class TeacherQuizViewSet(viewsets.ModelViewSet):
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
         if request.query_params.get("group") == "true" and instance.group_id:
-            Quiz.objects.filter(group_id=instance.group_id).delete()
+            Quiz.objects.filter(group_id=instance.group_id, teacher=instance.teacher).delete()
             return Response(status=status.HTTP_204_NO_CONTENT)
         return super().destroy(request, *args, **kwargs)
 
@@ -1000,6 +1058,7 @@ class TeacherQuizViewSet(viewsets.ModelViewSet):
 class TeacherAnnouncementViewSet(viewsets.ModelViewSet):
     permission_classes = [IsTeacher]
     serializer_class = SubjectAnnouncementSerializer
+    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
 
     def get_queryset(self):
         teacher = _teacher_for_user(self.request.user)
@@ -1056,17 +1115,14 @@ class TeacherAnnouncementViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_201_CREATED,
             )
 
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        serializer.save(teacher=teacher)
-        return Response(serializer.data, status=status.HTTP_201_CREATED)
+        return Response({"detail": "اختر فصلاً واحداً على الأقل"}, status=status.HTTP_400_BAD_REQUEST)
 
     def partial_update(self, request, *args, **kwargs):
         instance = self.get_object()
         data = request.data.copy()
         apply_group = str(data.get("applyToGroup", "false")).lower() in ("1", "true", "yes")
         targets = (
-            SubjectAnnouncement.objects.filter(group_id=instance.group_id)
+            SubjectAnnouncement.objects.filter(group_id=instance.group_id, teacher=instance.teacher)
             if apply_group and instance.group_id
             else SubjectAnnouncement.objects.filter(id=instance.id)
         )
@@ -1080,6 +1136,9 @@ class TeacherAnnouncementViewSet(viewsets.ModelViewSet):
         sync_classes = str(data.get("syncClasses", "false")).lower() in ("1", "true", "yes")
 
         if sync_classes and class_ids and instance.group_id:
+            access_err = _validate_teacher_class_ids_response(instance.teacher, class_ids)
+            if access_err:
+                return access_err
             try:
                 self._sync_group_targets(instance, class_ids, patch_fields)
             except ValueError as exc:
@@ -1096,7 +1155,9 @@ class TeacherAnnouncementViewSet(viewsets.ModelViewSet):
     def _sync_group_targets(self, instance, class_ids, patch_fields):
         group_id = instance.group_id
         teacher = instance.teacher
-        existing_qs = SubjectAnnouncement.objects.filter(group_id=group_id).select_related("school_class")
+        existing_qs = SubjectAnnouncement.objects.filter(
+            group_id=group_id, teacher=teacher
+        ).select_related("school_class")
         existing_map = {str(row.school_class_id): row for row in existing_qs}
         desired = {str(class_id) for class_id in class_ids}
 
@@ -1128,7 +1189,9 @@ class TeacherAnnouncementViewSet(viewsets.ModelViewSet):
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
         if request.query_params.get("group") == "true" and instance.group_id:
-            SubjectAnnouncement.objects.filter(group_id=instance.group_id).delete()
+            SubjectAnnouncement.objects.filter(
+                group_id=instance.group_id, teacher=instance.teacher
+            ).delete()
             return Response(status=status.HTTP_204_NO_CONTENT)
         return super().destroy(request, *args, **kwargs)
 
@@ -1138,6 +1201,7 @@ class TeacherMaterialViewSet(viewsets.ModelViewSet):
     permission_classes = [IsTeacher]
     serializer_class = SubjectMaterialSerializer
     parser_classes = [MultiPartParser, FormParser, JSONParser]
+    http_method_names = ["get", "post", "patch", "delete", "head", "options"]
 
     def get_queryset(self):
         teacher = _teacher_for_user(self.request.user)
@@ -1202,21 +1266,14 @@ class TeacherMaterialViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_201_CREATED,
             )
 
-        serializer = self.get_serializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        material = serializer.save(teacher=teacher)
-        add_attachments_to_material(material, file_items)
-        return Response(
-            SubjectMaterialSerializer(material, context={"request": request}).data,
-            status=status.HTTP_201_CREATED,
-        )
+        return Response({"detail": "اختر فصلاً واحداً على الأقل"}, status=status.HTTP_400_BAD_REQUEST)
 
     def partial_update(self, request, *args, **kwargs):
         instance = self.get_object()
         data = request.data.copy()
         apply_group = str(data.get("applyToGroup", "false")).lower() in ("1", "true", "yes")
         targets = (
-            SubjectMaterial.objects.filter(group_id=instance.group_id)
+            SubjectMaterial.objects.filter(group_id=instance.group_id, teacher=instance.teacher)
             if apply_group and instance.group_id
             else SubjectMaterial.objects.filter(id=instance.id)
         )
@@ -1247,6 +1304,9 @@ class TeacherMaterialViewSet(viewsets.ModelViewSet):
             remove_material_attachments(instance, remove_ids, apply_to_group=apply_group)
 
         if sync_classes and class_ids and instance.group_id:
+            access_err = _validate_teacher_class_ids_response(instance.teacher, class_ids)
+            if access_err:
+                return access_err
             try:
                 self._sync_group_targets(instance, class_ids, patch_fields, file_items)
             except ValueError as exc:
@@ -1266,7 +1326,9 @@ class TeacherMaterialViewSet(viewsets.ModelViewSet):
     def _sync_group_targets(self, instance, class_ids, patch_fields, file_items):
         group_id = instance.group_id
         teacher = instance.teacher
-        existing_qs = SubjectMaterial.objects.filter(group_id=group_id).select_related(
+        existing_qs = SubjectMaterial.objects.filter(
+            group_id=group_id, teacher=teacher
+        ).select_related(
             "school_class"
         ).prefetch_related("files")
         existing_map = {str(row.school_class_id): row for row in existing_qs}
@@ -1308,7 +1370,9 @@ class TeacherMaterialViewSet(viewsets.ModelViewSet):
     def destroy(self, request, *args, **kwargs):
         instance = self.get_object()
         if request.query_params.get("group") == "true" and instance.group_id:
-            SubjectMaterial.objects.filter(group_id=instance.group_id).delete()
+            SubjectMaterial.objects.filter(
+                group_id=instance.group_id, teacher=instance.teacher
+            ).delete()
             return Response(status=status.HTTP_204_NO_CONTENT)
         return super().destroy(request, *args, **kwargs)
 
@@ -1489,7 +1553,7 @@ class ParentHomeworkView(APIView):
             return Response({"detail": "لا يوجد طالب مرتبط"}, status=status.HTTP_404_NOT_FOUND)
 
         homework_id = request.data.get("homeworkId")
-        homework = Homework.objects.filter(id=homework_id).first()
+        homework = _scope_operational_term(Homework.objects.filter(id=homework_id)).first()
         if not homework or homework.school_class_id != child.school_class_id:
             return Response({"detail": "الواجب غير متاح"}, status=status.HTTP_400_BAD_REQUEST)
         if not homework_is_open(homework):
@@ -1497,23 +1561,54 @@ class ParentHomeworkView(APIView):
 
         content = str(request.data.get("content", "")).strip()
         attachment = request.FILES.get("attachment")
-        existing = HomeworkSubmission.objects.filter(homework=homework, student=child).first()
-
-        has_text = bool(content)
-        has_file = bool(attachment) or bool(existing and existing.attachment)
-        if not has_text and not has_file:
-            return Response({"detail": "أضف نصاً أو مرفقاً للتسليم"}, status=status.HTTP_400_BAD_REQUEST)
-
-        submission, created = HomeworkSubmission.objects.update_or_create(
-            homework=homework,
-            student=child,
-            defaults={"content": content, "max_score": homework.max_score},
-        )
         if attachment:
-            submission.attachment = attachment
-        if not created:
-            submission.submitted_at = timezone.now()
-        submission.save()
+            from assignments.attachment_utils import validate_uploaded_file
+
+            validate_uploaded_file(attachment)
+
+        from django.db import IntegrityError
+
+        with transaction.atomic():
+            existing = (
+                HomeworkSubmission.objects.select_for_update()
+                .filter(homework=homework, student=child)
+                .first()
+            )
+            has_text = bool(content)
+            has_file = bool(attachment) or bool(existing and existing.attachment)
+            if not has_text and not has_file:
+                return Response({"detail": "أضف نصاً أو مرفقاً للتسليم"}, status=status.HTTP_400_BAD_REQUEST)
+
+            if existing:
+                existing.content = content
+                existing.max_score = homework.max_score
+                existing.submitted_at = timezone.now()
+                if attachment:
+                    existing.attachment = attachment
+                existing.save()
+                submission, created = existing, False
+            else:
+                try:
+                    with transaction.atomic():
+                        submission = HomeworkSubmission.objects.create(
+                            homework=homework,
+                            student=child,
+                            content=content,
+                            max_score=homework.max_score,
+                            attachment=attachment,
+                        )
+                    created = True
+                except IntegrityError:
+                    submission = HomeworkSubmission.objects.select_for_update().get(
+                        homework=homework, student=child
+                    )
+                    submission.content = content
+                    submission.max_score = homework.max_score
+                    submission.submitted_at = timezone.now()
+                    if attachment:
+                        submission.attachment = attachment
+                    submission.save()
+                    created = False
 
         return Response(
             HomeworkSubmissionSerializer(
@@ -1741,7 +1836,9 @@ class ParentHomeworkDetailView(APIView):
             return Response({"detail": "لا يوجد طالب مرتبط"}, status=status.HTTP_404_NOT_FOUND)
 
         homework = (
-            Homework.objects.filter(id=homework_id, school_class_id=child.school_class_id)
+            _scope_operational_term(
+                Homework.objects.filter(id=homework_id, school_class_id=child.school_class_id)
+            )
             .select_related("teacher", "school_class")
             .prefetch_related("attachment_files")
             .first()
@@ -1761,11 +1858,9 @@ class ParentQuizzesView(APIView):
         child = _child_for_parent(request.user)
         if not child or not child.school_class_id:
             return Response([])
-        quizzes = (
+        quizzes = _scope_operational_term(
             Quiz.objects.filter(school_class_id=child.school_class_id)
-            .select_related("school_class", "teacher")
-            .prefetch_related("questions")
-        )
+        ).select_related("school_class", "teacher").prefetch_related("questions")
         return Response(
             QuizSerializer(quizzes, many=True, context={"request": request, "hide_quiz_answers": True, "student": child}).data
         )
@@ -1773,9 +1868,9 @@ class ParentQuizzesView(APIView):
     def post(self, request):
         import json
 
+        from assignments.models import QuizAttempt
         from assignments.quiz_services import (
-            can_take_quiz_attempt,
-            quiz_attempt_count,
+            quiz_attempt_is_expired,
             quiz_attempts_remaining,
             quiz_has_manual_questions,
             quiz_is_open,
@@ -1811,11 +1906,6 @@ class ParentQuizzesView(APIView):
         if not quiz_is_open(quiz):
             return Response({"detail": "الاختبار غير متاح حالياً"}, status=status.HTTP_400_BAD_REQUEST)
 
-        if not can_take_quiz_attempt(quiz, child):
-            return Response({"detail": "استنفدت جميع المحاولات المتاحة"}, status=status.HTTP_400_BAD_REQUEST)
-
-        attempt_number = quiz_attempt_count(quiz, child) + 1
-
         questions = list(quiz.questions.all())
         for index, question in enumerate(questions):
             if question.question_type != QuestionType.ESSAY:
@@ -1831,21 +1921,46 @@ class ParentQuizzesView(APIView):
         max_score = quiz_max_score(questions)
         fully_graded = not quiz_has_manual_questions(questions)
 
-        submission = QuizSubmission.objects.create(
-            quiz=quiz,
-            student=child,
-            attempt_number=attempt_number,
-            answers=answers,
-            auto_score=auto_score,
-            manual_scores={},
-            score=auto_score,
-            max_score=max_score,
-            time_spent_seconds=time_spent,
-            teacher_note="",
-            graded_at=timezone.now() if fully_graded else None,
-        )
-        if essay_files:
-            save_quiz_answer_attachments(submission, essay_files)
+        now = timezone.now()
+        with transaction.atomic():
+            attempt = (
+                QuizAttempt.objects.select_for_update()
+                .filter(quiz=quiz, student=child, submitted_at__isnull=True)
+                .order_by("-attempt_number")
+                .first()
+            )
+            if not attempt:
+                return Response(
+                    {"detail": "يرجى بدء المحاولة أولاً"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            if quiz_attempt_is_expired(quiz, attempt, now):
+                attempt.submitted_at = now
+                attempt.save(update_fields=["submitted_at"])
+                return Response(
+                    {"detail": "انتهى وقت المحاولة. يمكنك بدء محاولة جديدة إن كانت متاحة"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            attempt_number = attempt.attempt_number
+            # Elapsed time is measured on the server from the recorded start.
+            time_spent = max(0, int((now - attempt.started_at).total_seconds()))
+            submission = QuizSubmission.objects.create(
+                quiz=quiz,
+                student=child,
+                attempt_number=attempt_number,
+                answers=answers,
+                auto_score=auto_score,
+                manual_scores={},
+                score=auto_score,
+                max_score=max_score,
+                time_spent_seconds=time_spent,
+                teacher_note="",
+                graded_at=now if fully_graded else None,
+            )
+            if essay_files:
+                save_quiz_answer_attachments(submission, essay_files)
+            attempt.submitted_at = now
+            attempt.save(update_fields=["submitted_at"])
 
         payload = QuizSubmissionSerializer(
             submission,
@@ -1855,6 +1970,79 @@ class ParentQuizzesView(APIView):
         payload["attemptsRemaining"] = quiz_attempts_remaining(quiz, child)
         return Response(payload, status=status.HTTP_201_CREATED)
 
+
+class ParentQuizStartView(APIView):
+    """Start (or resume) a timed quiz attempt; timer is tracked server-side."""
+
+    permission_classes = [IsParent]
+
+    def post(self, request, quiz_id):
+        from assignments.models import QuizAttempt
+        from assignments.quiz_services import (
+            quiz_attempt_expires_at,
+            quiz_attempt_is_expired,
+            quiz_is_open,
+            quiz_max_attempts,
+        )
+
+        child = _child_for_parent(request.user)
+        if not child or not child.school_class_id:
+            return Response({"detail": "لا يوجد طالب مرتبط"}, status=status.HTTP_404_NOT_FOUND)
+
+        quiz = _scope_operational_term(
+            Quiz.objects.filter(id=quiz_id, school_class_id=child.school_class_id)
+        ).first()
+        if not quiz:
+            return Response({"detail": "الاختبار غير متاح"}, status=status.HTTP_404_NOT_FOUND)
+
+        now = timezone.now()
+        if not quiz_is_open(quiz, now):
+            return Response({"detail": "الاختبار غير متاح حالياً"}, status=status.HTTP_400_BAD_REQUEST)
+
+        with transaction.atomic():
+            open_attempt = (
+                QuizAttempt.objects.select_for_update()
+                .filter(quiz=quiz, student=child, submitted_at__isnull=True)
+                .order_by("-attempt_number")
+                .first()
+            )
+            if open_attempt and quiz_attempt_is_expired(quiz, open_attempt, now):
+                # Expired attempts are consumed so reloading cannot reset the timer.
+                open_attempt.submitted_at = now
+                open_attempt.save(update_fields=["submitted_at"])
+                open_attempt = None
+            if open_attempt is None:
+                used_numbers = set(
+                    QuizAttempt.objects.filter(quiz=quiz, student=child).values_list(
+                        "attempt_number", flat=True
+                    )
+                )
+                used_numbers.update(
+                    QuizSubmission.objects.filter(quiz=quiz, student=child).values_list(
+                        "attempt_number", flat=True
+                    )
+                )
+                if len(used_numbers) >= quiz_max_attempts(quiz):
+                    return Response(
+                        {"detail": "استنفدت جميع المحاولات المتاحة"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                next_number = max(used_numbers) + 1 if used_numbers else 1
+                open_attempt = QuizAttempt.objects.create(
+                    quiz=quiz,
+                    student=child,
+                    attempt_number=next_number,
+                )
+
+        expires_at = quiz_attempt_expires_at(quiz, open_attempt.started_at)
+        return Response(
+            {
+                "attemptNumber": open_attempt.attempt_number,
+                "startedAt": open_attempt.started_at.isoformat(),
+                "expiresAt": expires_at.isoformat() if expires_at else None,
+                "durationMinutes": quiz.duration_minutes,
+            }
+        )
 
 
 class ParentQuizReviewView(APIView):
@@ -1866,7 +2054,9 @@ class ParentQuizReviewView(APIView):
             return Response({"detail": "لا يوجد طالب مرتبط"}, status=status.HTTP_404_NOT_FOUND)
 
         quiz = (
-            Quiz.objects.filter(id=quiz_id, school_class_id=child.school_class_id)
+            _scope_operational_term(
+                Quiz.objects.filter(id=quiz_id, school_class_id=child.school_class_id)
+            )
             .select_related("school_class", "teacher")
             .prefetch_related("questions")
             .first()
@@ -1889,15 +2079,19 @@ class ParentQuizReviewView(APIView):
         if not submission:
             return Response({"detail": "لم يتم تسليم هذا الاختبار"}, status=status.HTTP_404_NOT_FOUND)
 
+        from assignments.quiz_services import quiz_attempts_remaining, quiz_is_open
+
+        # Answer keys stay hidden while the student can still take another attempt.
+        hide_answers = quiz_attempts_remaining(quiz, child) > 0 and quiz_is_open(quiz)
         return Response(
             {
                 "quiz": QuizSerializer(
                     quiz,
-                    context={"request": request, "hide_quiz_answers": False},
+                    context={"request": request, "hide_quiz_answers": hide_answers},
                 ).data,
                 "submission": QuizSubmissionSerializer(
                     submission,
-                    context={"request": request, "hide_grades_from_student": False},
+                    context={"request": request, "hide_grades_from_student": True},
                 ).data,
             }
         )

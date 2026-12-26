@@ -99,13 +99,18 @@ def serialize_parent_archive_overview(student):
     return sorted(years_map.values(), key=lambda item: item["yearName"], reverse=True)
 
 
-def serialize_parent_archive_term_grades(student, term: AcademicTerm):
-    if term.is_current and term.academic_year.is_active:
-        current = get_current_academic_term()
-        if current and current.id == term.id:
-            from rest_framework import serializers
+def _require_archived_term(term: AcademicTerm):
+    if term.is_closed or term.academic_year.status == AcademicYear.STATUS_ARCHIVED:
+        return
+    from rest_framework import serializers
 
-            raise serializers.ValidationError({"detail": "العلامات الحالية متاحة من صفحة العلامات"})
+    raise serializers.ValidationError(
+        {"detail": "هذا الفصل ليس مؤرشفاً بعد. البيانات الحالية متاحة من صفحة العلامات."}
+    )
+
+
+def serialize_parent_archive_term_grades(student, term: AcademicTerm):
+    _require_archived_term(term)
     return serialize_parent_subject_grades(student, academic_term=term)
 
 
@@ -174,6 +179,7 @@ def serialize_teacher_archive_overview(teacher):
 
 
 def serialize_teacher_archive_term_classes(teacher, term: AcademicTerm):
+    _require_archived_term(term)
     class_ids = set(
         SubjectGradeScheme.objects.filter(teacher=teacher, academic_term=term).values_list(
             "school_class_id", flat=True
@@ -199,6 +205,8 @@ def serialize_teacher_archive_term_classes(teacher, term: AcademicTerm):
 
 def serialize_teacher_archive_class_grades(teacher, term: AcademicTerm, school_class, subject=None):
     from academics.grade_scheme_services import serialize_scheme_entries
+
+    _require_archived_term(term)
 
     schemes = SubjectGradeScheme.objects.filter(
         teacher=teacher,

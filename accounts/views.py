@@ -19,21 +19,13 @@ from accounts.auth_cookies import (
 from accounts.models import User
 from accounts.roles import ADMIN_ROLES
 from accounts.serializers import UserCreateSerializer, UserSerializer
-from accounts.utils import generate_secure_password
+from accounts.utils import generate_secure_password, revoke_user_tokens, user_authentication_rule
 from config.permissions import IsSuperAdmin
 from config.throttling import LoginHourlyRateThrottle, LoginRateThrottle
 
 
-def user_authentication_rule(user) -> bool:
-    """SimpleJWT rule: reject inactive custom status as well as is_active=False."""
-    if user is None:
-        return False
-    if not getattr(user, "is_active", True):
-        return False
-    return getattr(user, "status", "active") == "active"
-
-
 class LoginView(APIView):
+    authentication_classes = []
     permission_classes = [AllowAny]
     throttle_classes = [LoginRateThrottle, LoginHourlyRateThrottle]
 
@@ -54,13 +46,8 @@ class LoginView(APIView):
         refresh = RefreshToken.for_user(auth_user)
         access = str(refresh.access_token)
         refresh_str = str(refresh)
-        response = Response(
-            {
-                "user": UserSerializer(auth_user).data,
-                "access": access,
-                "refresh": refresh_str,
-            }
-        )
+        # Tokens travel only in HttpOnly cookies — never in the JSON body.
+        response = Response({"user": UserSerializer(auth_user).data})
         set_auth_cookies(response, request, access, refresh_str, remember=remember)
         return response
 
@@ -127,7 +114,7 @@ class StatusAwareTokenRefreshView(TokenRefreshView):
         access = data.get("access")
         new_refresh = data.get("refresh") or raw
         remember = remember_from_request(request)
-        response = Response(data)
+        response = Response({"detail": "تم تحديث الجلسة"})
         if access and new_refresh:
             set_auth_cookies(response, request, access, new_refresh, remember=remember)
         return response
@@ -148,6 +135,7 @@ class AdminUserViewSet(viewsets.ModelViewSet):
         new_password = generate_secure_password()
         user.set_password(new_password)
         user.save(update_fields=["password"])
+        revoke_user_tokens(user)
         return Response(
             {
                 "userId": str(user.id),

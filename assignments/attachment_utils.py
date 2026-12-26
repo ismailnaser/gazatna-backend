@@ -185,6 +185,7 @@ def collect_quiz_essay_files(request):
             continue
         qid = key[len("essayFile_") :].strip()
         if qid and uploaded:
+            validate_uploaded_file(uploaded)
             mapping[qid] = uploaded
     return mapping
 

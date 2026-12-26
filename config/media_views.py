@@ -2,8 +2,8 @@ from django.http import FileResponse, Http404
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework_simplejwt.authentication import JWTAuthentication
 
+from accounts.authentication import CookieJWTAuthentication
 from config.media_access import (
     is_public_media_path,
     normalize_media_path,
@@ -13,14 +13,18 @@ from config.media_access import (
 )
 
 
+_INLINE_IMAGE_EXTS = {"jpg", "jpeg", "png", "gif", "webp", "bmp"}
+
+
 def _serve_file(media_file, *, as_attachment: bool) -> FileResponse:
     response = FileResponse(media_file.open("rb"), as_attachment=as_attachment)
-    # Defense in depth: never let SVG execute even if an old file remains on disk.
+    response["X-Content-Type-Options"] = "nosniff"
     name = media_file.name.lower()
-    if name.endswith(".svg"):
+    ext = name.rsplit(".", 1)[-1] if "." in name else ""
+    # Defense in depth: never let SVG (or any non-image on public paths) render inline.
+    if name.endswith(".svg") or (not as_attachment and ext not in _INLINE_IMAGE_EXTS):
         response["Content-Disposition"] = f'attachment; filename="{media_file.name}"'
         response["Content-Type"] = "application/octet-stream"
-        response["X-Content-Type-Options"] = "nosniff"
     return response
 
 
@@ -48,7 +52,7 @@ class ProtectedMediaView(APIView):
         if verify_media_signature(cleaned, signature, expires):
             return _serve_file(media_file, as_attachment=True)
 
-        jwt_auth = JWTAuthentication()
+        jwt_auth = CookieJWTAuthentication()
         auth_result = jwt_auth.authenticate(request)
         if auth_result:
             user, _token = auth_result

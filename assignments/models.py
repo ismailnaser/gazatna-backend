@@ -156,6 +156,25 @@ class QuizSubmission(models.Model):
         verbose_name_plural = "تسليمات الاختبارات"
 
 
+class QuizAttempt(models.Model):
+    """Server-side record of when a timed quiz attempt started."""
+
+    quiz = models.ForeignKey(Quiz, on_delete=models.CASCADE, related_name="attempts")
+    student = models.ForeignKey("academics.Student", on_delete=models.CASCADE, related_name="quiz_attempts")
+    attempt_number = models.PositiveSmallIntegerField(default=1)
+    started_at = models.DateTimeField(auto_now_add=True)
+    submitted_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        unique_together = [("quiz", "student", "attempt_number")]
+        verbose_name = "محاولة اختبار"
+        verbose_name_plural = "محاولات الاختبار"
+        ordering = ["quiz", "student", "attempt_number"]
+
+    def __str__(self):
+        return f"{self.quiz_id}:{self.student_id}#{self.attempt_number}"
+
+
 class QuizAnswerAttachment(models.Model):
     submission = models.ForeignKey(
         QuizSubmission, on_delete=models.CASCADE, related_name="answer_attachments"

@@ -549,6 +549,8 @@ class AdminSiteSettingsView(APIView):
         )
 
     def _patch_site_settings(self, request):
+        from config.html_sanitize import sanitize_html
+
         s = SiteSettings.get()
         is_multipart = request.content_type and "multipart" in request.content_type
         data = request.data
@@ -587,17 +589,17 @@ class AdminSiteSettingsView(APIView):
         if not isinstance(hero, dict):
             hero = {}
         if "welcome" in hero:
-            s.hero_welcome = hero["welcome"]
+            s.hero_welcome = sanitize_html(str(hero["welcome"]))
         if "schoolName" in hero:
-            s.hero_school_name = hero["schoolName"]
+            s.hero_school_name = sanitize_html(str(hero["schoolName"]))
         if "tagline" in hero:
-            s.hero_tagline = hero["tagline"]
+            s.hero_tagline = sanitize_html(str(hero["tagline"]))
         if "description" in hero:
-            s.hero_description = hero["description"]
+            s.hero_description = sanitize_html(str(hero["description"]))
         if "ctaPrimary" in hero:
-            s.hero_cta_primary = hero["ctaPrimary"]
+            s.hero_cta_primary = sanitize_html(str(hero["ctaPrimary"]))
         if "ctaSecondary" in hero:
-            s.hero_cta_secondary = hero["ctaSecondary"]
+            s.hero_cta_secondary = sanitize_html(str(hero["ctaSecondary"]))
         if "imageHeight" in hero:
             s.hero_image_height = str(hero["imageHeight"]).strip() or "100dvh"
         if "imageObjectFit" in hero:
@@ -611,24 +613,24 @@ class AdminSiteSettingsView(APIView):
         if not isinstance(about, dict):
             about = {}
         if "description" in about:
-            s.about_description = about["description"]
+            s.about_description = sanitize_html(str(about["description"]))
         if "vision" in about:
-            s.about_vision = about["vision"]
+            s.about_vision = sanitize_html(str(about["vision"]))
         if "mission" in about:
-            s.about_mission = about["mission"]
+            s.about_mission = sanitize_html(str(about["mission"]))
 
         contact = self._parse_nested(data.get("contact")) if is_multipart else data.get("contact", {})
         if not isinstance(contact, dict):
             contact = {}
 
         if "address" in contact:
-            s.contact_address = contact["address"]
+            s.contact_address = sanitize_html(str(contact["address"]))
         if "phone" in contact:
-            s.contact_phone = contact["phone"]
+            s.contact_phone = str(contact["phone"]).strip()
         if "email" in contact:
-            s.contact_email = contact["email"]
+            s.contact_email = str(contact["email"]).strip()
         if "footerTagline" in contact:
-            s.footer_tagline = contact["footerTagline"]
+            s.footer_tagline = sanitize_html(str(contact["footerTagline"]))
 
         reg = self._parse_nested(data.get("registration")) if is_multipart else data.get("registration", {})
         if not isinstance(reg, dict):
@@ -655,7 +657,7 @@ class AdminSiteSettingsView(APIView):
                 if not isinstance(row, dict):
                     continue
                 grade = str(row.get("grade", "")).strip()
-                desc = str(row.get("description", "")).strip()
+                desc = sanitize_html(str(row.get("description", "")).strip())
                 if grade:
                     next_map[grade] = desc
             s.programs_by_grade = next_map
@@ -787,16 +789,17 @@ class AdminApproveAdmissionView(APIView):
             context={"request": request},
         )
         serializer.is_valid(raise_exception=True)
-        student = serializer.save()
-        generated_password = getattr(student, "_generated_password", None)
-        StudentFeeBalance.objects.get_or_create(student=student, defaults={"total": 0, "paid": 0})
-        apply_plan_to_student(student)
+        with transaction.atomic():
+            student = serializer.save()
+            generated_password = getattr(student, "_generated_password", None)
+            StudentFeeBalance.objects.get_or_create(student=student, defaults={"total": 0, "paid": 0})
+            apply_plan_to_student(student)
 
-        app.status = "approved"
-        app.approved_student = student
-        app.approved_by = request.user
-        app.approved_at = timezone.now()
-        app.save(update_fields=["status", "approved_student", "approved_by", "approved_at"])
+            app.status = "approved"
+            app.approved_student = student
+            app.approved_by = request.user
+            app.approved_at = timezone.now()
+            app.save(update_fields=["status", "approved_student", "approved_by", "approved_at"])
 
         return Response(
             {
@@ -826,18 +829,19 @@ class AdminUnapproveAdmissionView(APIView):
         if app.status != "approved":
             return Response({"detail": "الطلب غير معتمد"}, status=status.HTTP_400_BAD_REQUEST)
 
-        student = app.approved_student
-        if student:
-            parent = student.parent
-            student.delete()
-            if parent:
-                parent.delete()
+        with transaction.atomic():
+            student = app.approved_student
+            if student:
+                parent = student.parent
+                student.delete()
+                if parent:
+                    parent.delete()
 
-        app.status = "pending"
-        app.approved_student = None
-        app.approved_by = None
-        app.approved_at = None
-        app.save(update_fields=["status", "approved_student", "approved_by", "approved_at"])
+            app.status = "pending"
+            app.approved_student = None
+            app.approved_by = None
+            app.approved_at = None
+            app.save(update_fields=["status", "approved_student", "approved_by", "approved_at"])
 
         return Response({"id": str(app.id), "status": app.status})
 

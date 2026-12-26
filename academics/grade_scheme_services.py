@@ -393,6 +393,8 @@ def upsert_grade_schemes(teacher, school_classes, subject_name, max_score, compo
 @transaction.atomic
 def save_scheme_entries_multi(teacher, school_classes, subject_name, entries_payload):
     academic_term = require_current_academic_term()
+    for school_class in school_classes:
+        assert_teacher_can_manage_scheme(teacher, school_class, subject_name)
     schemes_by_class_id = {}
     template = get_grade_scheme_template(academic_term)
     for school_class in school_classes:
@@ -463,8 +465,6 @@ def serialize_entries_for_classes(teacher, school_classes, subject_name=""):
                 subject=subject_name,
                 academic_term=academic_term,
             ).first()
-            if scheme:
-                ensure_scheme_entries(scheme)
         rows.extend(serialize_scheme_entries(scheme, school_class))
     return rows
 

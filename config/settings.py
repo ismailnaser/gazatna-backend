@@ -106,7 +106,7 @@ WSGI_APPLICATION = "config.wsgi.application"
 if IS_PRODUCTION:
     raw_hosts = config(
         "ALLOWED_HOSTS",
-        default="gzs.edu.ps,www.gzs.edu.ps,django.gzs.edu.ps,www.django.gzs.edu.ps,localhost,127.0.0.1",
+        default="gzs.edu.ps,www.gzs.edu.ps,django.gzs.edu.ps,www.django.gzs.edu.ps",
     )
     ALLOWED_HOSTS = [h.strip() for h in raw_hosts.split(",") if h.strip()]
     # Reject wildcard in production — it disables Host header protection.
@@ -165,9 +165,11 @@ if IS_PRODUCTION:
     SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
+    SECURE_SSL_REDIRECT = config("SECURE_SSL_REDIRECT", default=True, cast=bool)
     SECURE_HSTS_SECONDS = 31_536_000
     SECURE_HSTS_INCLUDE_SUBDOMAINS = True
     SECURE_CONTENT_TYPE_NOSNIFF = True
+    SECURE_REFERRER_POLICY = "same-origin"
 else:
     ALLOWED_HOSTS = config("ALLOWED_HOSTS", default="localhost,127.0.0.1").split(",")
     DATABASES = {

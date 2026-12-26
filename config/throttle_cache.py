@@ -42,5 +42,7 @@ def bump_counter(key: str, window_seconds: int) -> int:
             cache.set(key, 1, window_seconds)
             return 1
     except Exception:
+        # Fail closed: callers compare the result against a limit, so a cache
+        # outage must block requests rather than silently disabling the limiter.
         logger.warning("throttle bump failed for %s", key, exc_info=False)
-        return 0
+        return 10**9

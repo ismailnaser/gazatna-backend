@@ -89,6 +89,7 @@ from config.serializers import (
     ParentChildSerializer,
     PaymentNoticeSerializer,
     ProgramSerializer,
+    PublicTeacherProfileSerializer,
     QuizSerializer,
     QuizSubmissionSerializer,
     SubjectAnnouncementSerializer,
@@ -145,7 +146,7 @@ from config.api_helpers import *  # noqa: F401,F403
 
 class PublicTeachersViewSet(CachedReadOnlyViewSetMixin, viewsets.ReadOnlyModelViewSet):
     permission_classes = [AllowAny]
-    serializer_class = TeacherProfileSerializer
+    serializer_class = PublicTeacherProfileSerializer
     queryset = TeacherProfile.objects.filter(is_public=True, staff_type__is_teacher=True).select_related(
         "staff_type"
     ).prefetch_related(
@@ -232,6 +233,9 @@ class AdminTeacherViewSet(viewsets.ModelViewSet):
         new_password = generate_secure_password()
         teacher.user.set_password(new_password)
         teacher.user.save(update_fields=["password"])
+        from accounts.utils import revoke_user_tokens
+
+        revoke_user_tokens(teacher.user)
         return Response(
             {
                 "teacherId": str(teacher.id),

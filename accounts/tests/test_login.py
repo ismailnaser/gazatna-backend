@@ -33,16 +33,18 @@ class LoginApiTests(APITestCase):
             status="inactive",
         )
 
-    def test_login_success_returns_tokens(self):
+    def test_login_success_sets_cookies_without_tokens_in_body(self):
         res = self.client.post(
             "/api/auth/login/",
             {"username": "parent_one", "password": self.password},
             format="json",
         )
         self.assertEqual(res.status_code, 200)
-        self.assertIn("access", res.data)
-        self.assertIn("refresh", res.data)
+        self.assertNotIn("access", res.data)
+        self.assertNotIn("refresh", res.data)
         self.assertEqual(res.data["user"]["role"], "parent")
+        self.assertIn("ghazatna_access", res.cookies)
+        self.assertIn("ghazatna_refresh", res.cookies)
 
     def test_wrong_password_uses_generic_message(self):
         res = self.client.post(
@@ -80,10 +82,26 @@ class LoginApiTests(APITestCase):
             {"username": "parent_one", "password": self.password},
             format="json",
         )
-        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {login.data['access']}")
+        self.assertEqual(login.status_code, 200)
+        self.client.credentials()
         res = self.client.get("/api/auth/me/")
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.data["username"], "parent_one")
+
+    def test_refresh_body_exposes_no_tokens(self):
+        self.client.post(
+            "/api/auth/login/",
+            {"username": "parent_one", "password": self.password},
+            format="json",
+        )
+        self.client.credentials()
+        res = self.client.post(
+            "/api/auth/token/refresh/", {}, format="json", HTTP_SEC_FETCH_SITE="same-origin"
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertNotIn("access", res.data)
+        self.assertNotIn("refresh", res.data)
+        self.assertIn("ghazatna_access", res.cookies)
 
     def test_login_sets_httponly_cookies(self):
         res = self.client.post(

@@ -1,9 +1,27 @@
 from datetime import date
 from decimal import Decimal
 
+from django.db.models import F, Q
 from django.utils import timezone
 
 from finance.models import FeeInstallment, FeePlan, StudentFeeBalance
+
+
+def _has_outstanding_dues(balance) -> bool:
+    total = Decimal(str(balance.total or 0))
+    paid = Decimal(str(balance.paid or 0))
+    return total > 0 and paid < total
+
+
+def resolve_fee_plan(student, plans_by_grade: dict[str, FeePlan] | None = None):
+    """Active plan for the student's grade, else a deactivated plan that still has dues."""
+    plan = get_fee_plan_for_student(student, plans_by_grade)
+    if plan:
+        return plan
+    balance = getattr(student, "fee_balance", None)
+    if balance is not None and balance.fee_plan_id and _has_outstanding_dues(balance):
+        return balance.fee_plan
+    return None
 
 
 def installment_label(inst) -> str:
@@ -60,7 +78,8 @@ def apply_plan_to_students(plan):
     from config.events import emit
 
     if not plan.is_active:
-        StudentFeeBalance.objects.filter(fee_plan=plan).update(fee_plan=None)
+        # Keep dues enforced on the deactivated plan; only detach settled balances.
+        StudentFeeBalance.objects.filter(fee_plan=plan).filter(Q(paid__gte=F("total"), total__gt=0) | Q(total__lte=0)).update(fee_plan=None)
         emit("finance.changed")
         return 0
 
@@ -88,7 +107,9 @@ def apply_plan_to_students(plan):
             total=plan.total_amount,
         )
 
-    StudentFeeBalance.objects.filter(fee_plan=plan).exclude(student_id__in=student_ids).update(fee_plan=None)
+    StudentFeeBalance.objects.filter(fee_plan=plan).exclude(student_id__in=student_ids).filter(
+        Q(paid__gte=F("total"), total__gt=0) | Q(total__lte=0)
+    ).update(fee_plan=None)
     emit("finance.changed")
     return len(student_ids)
 
@@ -129,7 +150,7 @@ def ensure_fee_plan_linked(student, plans_by_grade: dict[str, FeePlan] | None = 
     if not hasattr(student, "fee_balance"):
         return None
     balance = student.fee_balance
-    plan = get_fee_plan_for_student(student, plans_by_grade)
+    plan = resolve_fee_plan(student, plans_by_grade)
     fields: dict = {}
     if not plan:
         if balance.fee_plan_id is not None:
@@ -142,7 +163,7 @@ def ensure_fee_plan_linked(student, plans_by_grade: dict[str, FeePlan] | None = 
         if balance.fee_plan_id != plan.id:
             fields["fee_plan_id"] = plan.id
             balance.fee_plan = plan
-        if balance.total != plan.total_amount:
+        if plan.is_active and balance.total != plan.total_amount:
             fields["total"] = plan.total_amount
             balance.total = plan.total_amount
     if fields:
@@ -249,17 +270,12 @@ def build_installment_notifications(balance, installments, paid):
     return notifications
 
 
-def restore_student_access_after_fees(student):
-    """Re-enable student account when fee obligations no longer block access."""
-    from academics.models import Student
+MANUAL_BLOCK_MESSAGE = "تم إيقاف حساب الطالب إدارياً. يرجى التواصل مع الإدارة."
 
-    status = build_fee_status(student)
-    if status.get("blocked"):
-        return status
-    if not student.is_active:
-        Student.objects.filter(pk=student.pk, is_active=False).update(is_active=True)
-        student.is_active = True
-    return status
+
+def restore_student_access_after_fees(student):
+    """Recompute the fee gate after a payment; admin deactivation is never undone here."""
+    return build_fee_status(student)
 
 
 def build_fee_status(
@@ -279,6 +295,8 @@ def build_fee_status(
 
     empty = {
         "blocked": False,
+        "blockReason": None,
+        "manuallyInactive": inactive,
         "fullyPaid": True,
         "requiredAmount": 0,
         "message": "",
@@ -291,24 +309,24 @@ def build_fee_status(
     if not hasattr(student, "fee_balance"):
         if inactive:
             empty["blocked"] = True
-            empty["message"] = (
-                "تم إيقاف الوصول إلى حساب الطالب بسبب الرسوم. "
-                "يرجى مراجعة صفحة المالية أو التواصل مع الإدارة."
-            )
+            empty["blockReason"] = "manual"
+            empty["message"] = MANUAL_BLOCK_MESSAGE
         return empty
 
     balance = (
         ensure_fee_plan_linked(student, plans_by_grade) if link_plan else student.fee_balance
     ) or student.fee_balance
-    plan = get_fee_plan_for_student(student, plans_by_grade)
+    plan = resolve_fee_plan(student, plans_by_grade)
     paid = Decimal(str(balance.paid or 0))
     total = Decimal(str(balance.total or 0))
     installments = get_installments(balance, student, plan=plan)
     notifications = build_installment_notifications(balance, installments, paid) if detail else []
 
-    def _pack(*, blocked, fully_paid, required, message, current, override=None, notices=None):
+    def _pack(*, blocked, fully_paid, required, message, current, override=None, notices=None, reason=None):
         return {
             "blocked": blocked,
+            "blockReason": reason,
+            "manuallyInactive": inactive,
             "fullyPaid": fully_paid,
             "requiredAmount": required,
             "message": message,
@@ -322,46 +340,30 @@ def build_fee_status(
             "accessOverrideUntil": override,
         }
 
-    if not plan:
+    def _manual_only(fully_paid, current=None, override=None, notices=None):
         return _pack(
-            blocked=False,
-            fully_paid=balance.fees_paid,
+            blocked=inactive,
+            fully_paid=fully_paid,
             required=0,
-            message="",
-            current=None,
-            notices=[],
+            message=MANUAL_BLOCK_MESSAGE if inactive else "",
+            current=current,
+            override=override,
+            notices=notices,
+            reason="manual" if inactive else None,
         )
+
+    if not plan:
+        return _manual_only(balance.fees_paid, notices=[])
 
     override_until = balance.access_override_until
     if override_until and override_until > timezone.now():
-        return _pack(
-            blocked=False,
-            fully_paid=balance.fees_paid,
-            required=0,
-            message="",
-            current=None,
-            override=override_until.isoformat(),
-        )
+        return _manual_only(balance.fees_paid, override=override_until.isoformat())
 
     if total > 0 and paid >= total:
-        return _pack(
-            blocked=False,
-            fully_paid=True,
-            required=0,
-            message="",
-            current=None,
-            notices=[],
-        )
+        return _manual_only(True, notices=[])
 
     if not installments:
-        return _pack(
-            blocked=False,
-            fully_paid=balance.fees_paid,
-            required=0,
-            message="",
-            current=None,
-            notices=[],
-        )
+        return _manual_only(balance.fees_paid, notices=[])
 
     today = date.today()
     scheduled = [inst for inst in installments if inst.start_date and inst.end_date]
@@ -387,38 +389,22 @@ def build_fee_status(
                     f"المطلوب لهذه الدفعة: {int(blocking.amount)} ₪ (انتهى الموعد: {blocking.end_date})."
                 )
         if inactive:
-            message = (
-                "تم إيقاف الوصول إلى حساب الطالب بسبب الرسوم المستحقة. "
-                f"{message}"
-            )
+            message = f"{MANUAL_BLOCK_MESSAGE} {message}"
         return _pack(
             blocked=True,
             fully_paid=False,
             required=float(remaining),
             message=message,
             current=_serialize_installment(blocking, paid, installments, today) if detail else None,
+            reason="fees",
         )
 
     current = next(
         (i for i in scheduled if i.start_date <= today <= i.end_date),
         scheduled[-1] if scheduled else None,
     )
-    if inactive:
-        return _pack(
-            blocked=True,
-            fully_paid=balance.fees_paid,
-            required=0,
-            message=(
-                "تم إيقاف الوصول إلى حساب الطالب بسبب الرسوم. "
-                "يرجى مراجعة صفحة المالية أو التواصل مع الإدارة."
-            ),
-            current=_serialize_installment(current, paid, installments, today) if current and detail else None,
-        )
-    return _pack(
-        blocked=False,
-        fully_paid=balance.fees_paid,
-        required=0,
-        message="",
+    return _manual_only(
+        balance.fees_paid,
         current=_serialize_installment(current, paid, installments, today) if current and detail else None,
     )
 
