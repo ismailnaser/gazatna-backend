@@ -1,5 +1,7 @@
 from datetime import date
 
+from django.db import transaction
+
 from academics.models import Grade, SchoolClass, Student
 
 SECTION_LABELS = ["أ", "ب", "ج", "د", "هـ", "و", "ز", "ح", "ط", "ي", "ك", "ل", "م", "ن", "س", "ع", "ف", "ص", "ق", "ر"]
@@ -11,28 +13,44 @@ class SectionSyncError(ValueError):
     pass
 
 
-def class_has_academic_data(school_class) -> bool:
-    """True when deleting this class would cascade-delete students' grades or content."""
-    from assignments.models import Homework, Quiz, SubjectAnnouncement, SubjectMaterial
-    from academics.models import (
-        ClassGradebook,
-        ClassSubjectAssignment,
-        Enrollment,
-        Student,
-        SubjectGradeScheme,
-    )
+def _delete_file(field_file):
+    if field_file and getattr(field_file, "name", ""):
+        field_file.delete(save=False)
 
-    return bool(
-        Student.objects.filter(school_class=school_class).exists()
-        or Enrollment.objects.filter(school_class=school_class).exists()
-        or ClassGradebook.objects.filter(school_class=school_class).exists()
-        or SubjectGradeScheme.objects.filter(school_class=school_class).exists()
-        or ClassSubjectAssignment.objects.filter(school_class=school_class).exists()
-        or Homework.objects.filter(school_class=school_class).exists()
-        or Quiz.objects.filter(school_class=school_class).exists()
-        or SubjectAnnouncement.objects.filter(school_class=school_class).exists()
-        or SubjectMaterial.objects.filter(school_class=school_class).exists()
-    )
+
+@transaction.atomic
+def delete_school_class(school_class):
+    """Delete a class with its academic content and unlink (keep) its students."""
+    from assignments.models import Homework, QuizAnswerAttachment, SubjectMaterial
+
+    for homework in Homework.objects.filter(school_class=school_class).prefetch_related(
+        "attachment_files", "submissions"
+    ):
+        _delete_file(homework.attachment)
+        for att in homework.attachment_files.all():
+            _delete_file(att.file)
+        for sub in homework.submissions.all():
+            _delete_file(sub.attachment)
+
+    for att in QuizAnswerAttachment.objects.filter(
+        submission__quiz__school_class=school_class
+    ):
+        _delete_file(att.file)
+
+    for material in SubjectMaterial.objects.filter(school_class=school_class).prefetch_related("files"):
+        for material_file in material.files.all():
+            _delete_file(material_file.file)
+
+    Student.objects.filter(school_class=school_class).update(school_class=None)
+    school_class.delete()
+
+
+@transaction.atomic
+def delete_grade(grade):
+    """Delete a grade stage with all of its classes and linked academic content."""
+    for school_class in list(SchoolClass.objects.filter(grade_level=grade.name).order_by("id")):
+        delete_school_class(school_class)
+    grade.delete()
 
 
 def format_section_display(grade_name: str, section: str) -> str:
@@ -127,11 +145,7 @@ def sync_grade_sections(grade: Grade, section_names=None):
                     name=format_section_display(grade.name, label),
                 )
         for school_class in existing[len(names) :]:
-            if class_has_academic_data(school_class):
-                raise SectionSyncError(
-                    f"لا يمكن حذف الشعبة {school_class.name} لوجود طلاب أو بيانات مرتبطة بها"
-                )
-            school_class.delete()
+            delete_school_class(school_class)
         return
 
     desired = int(grade.sections_count or 0)
@@ -141,12 +155,7 @@ def sync_grade_sections(grade: Grade, section_names=None):
 
     if len(existing) > desired:
         for school_class in existing[desired:]:
-            if class_has_academic_data(school_class):
-                raise SectionSyncError(
-                    f"لا يمكن حذف الشعبة {school_class.name} لوجود طلاب أو بيانات مرتبطة بها"
-                )
-        for school_class in existing[desired:]:
-            school_class.delete()
+            delete_school_class(school_class)
         existing = existing[:desired]
 
     used = {school_class.section for school_class in existing if school_class.section}

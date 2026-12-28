@@ -1060,6 +1060,7 @@ class QuizSerializer(serializers.ModelSerializer):
     attemptCount = serializers.SerializerMethodField()
     attemptsRemaining = serializers.SerializerMethodField()
     canRetake = serializers.SerializerMethodField()
+    activeAttempt = serializers.SerializerMethodField()
     createdAt = serializers.DateTimeField(source="created_at", read_only=True)
     questions = QuizQuestionSerializer(many=True, required=False)
 
@@ -1088,6 +1089,7 @@ class QuizSerializer(serializers.ModelSerializer):
             "attemptCount",
             "attemptsRemaining",
             "canRetake",
+            "activeAttempt",
             "status",
             "questions",
             "createdAt",
@@ -1127,6 +1129,30 @@ class QuizSerializer(serializers.ModelSerializer):
         from assignments.quiz_services import can_take_quiz_attempt
 
         return can_take_quiz_attempt(obj, student)
+
+    def get_activeAttempt(self, obj):
+        student = self.context.get("student")
+        if not student:
+            return None
+        from assignments.models import QuizAttempt
+        from assignments.quiz_services import (
+            quiz_attempt_expires_at,
+            quiz_attempt_is_expired,
+        )
+
+        attempt = (
+            QuizAttempt.objects.filter(quiz=obj, student=student, submitted_at__isnull=True)
+            .order_by("-attempt_number")
+            .first()
+        )
+        if not attempt or quiz_attempt_is_expired(obj, attempt):
+            return None
+        expires_at = quiz_attempt_expires_at(obj, attempt.started_at)
+        return {
+            "attemptNumber": attempt.attempt_number,
+            "startedAt": attempt.started_at.isoformat(),
+            "expiresAt": expires_at.isoformat() if expires_at else None,
+        }
 
     def create(self, validated_data):
         questions_data = validated_data.pop("questions", [])

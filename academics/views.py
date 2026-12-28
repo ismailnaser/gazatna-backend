@@ -383,14 +383,10 @@ class AdminClassViewSet(viewsets.ModelViewSet):
         )
 
     def perform_destroy(self, instance):
-        from academics.services import class_has_academic_data
+        from academics.services import delete_school_class
 
-        if class_has_academic_data(instance):
-            raise ValidationError(
-                {"detail": "لا يمكن حذف الفصل لوجود طلاب أو درجات أو محتوى مرتبط به"}
-            )
         grade_level = instance.grade_level
-        instance.delete()
+        delete_school_class(instance)
         _sync_grade_sections_count(grade_level)
 
 
@@ -481,17 +477,11 @@ class AdminGradeViewSet(viewsets.ModelViewSet):
         return Response(GradeSerializer(ordered, many=True).data)
 
     def destroy(self, request, *args, **kwargs):
-        from academics.services import class_has_academic_data
+        from academics.services import delete_grade
 
         grade = self.get_object()
-        classes = list(SchoolClass.objects.filter(grade_level=grade.name))
-        if any(class_has_academic_data(school_class) for school_class in classes):
-            return Response(
-                {"detail": "لا يمكن حذف الصف لوجود شعب تحتوي على طلاب أو درجات أو محتوى مرتبط"},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-        SchoolClass.objects.filter(grade_level=grade.name).delete()
-        return super().destroy(request, *args, **kwargs)
+        delete_grade(grade)
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 

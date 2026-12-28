@@ -579,6 +579,66 @@ class TeacherQuizViewSet(viewsets.ModelViewSet):
             qs = qs.filter(school_class_id=class_id)
         return qs.order_by("-created_at")
 
+    def _validate_quiz_subject_classes_response(self, teacher, subject, class_ids):
+        from academics.grade_scheme_services import (
+            teacher_subject_class_map,
+            teacher_teaches_subject,
+        )
+
+        subject = (subject or "").strip()
+        if not subject:
+            return Response({"detail": "يرجى اختيار المادة"}, status=status.HTTP_400_BAD_REQUEST)
+        if not teacher_teaches_subject(teacher, subject):
+            return Response(
+                {"detail": "هذه المادة غير مسندة إليك"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        subject_map = teacher_subject_class_map(teacher)
+        subject_key = next(
+            (name for name in subject_map if name.strip() == subject),
+            None,
+        )
+        allowed_ids = set()
+        if subject_key is not None:
+            for class_id in subject_map.get(subject_key) or []:
+                try:
+                    allowed_ids.add(int(class_id))
+                except (TypeError, ValueError):
+                    continue
+        if not allowed_ids:
+            return Response(
+                {"detail": f"لا تدرّس مادة {subject} في أي فصل"},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        parsed_ids = []
+        for class_id in class_ids:
+            try:
+                parsed_ids.append(int(class_id))
+            except (TypeError, ValueError):
+                return Response(
+                    {"detail": "معرّف فصل غير صالح"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+        if not parsed_ids:
+            return None
+
+        classes = {row.id: row for row in SchoolClass.objects.filter(id__in=parsed_ids)}
+        for class_id in parsed_ids:
+            school_class = classes.get(class_id)
+            if not school_class:
+                return Response(
+                    {"detail": "الصف غير موجود"},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            if class_id not in allowed_ids:
+                return Response(
+                    {"detail": f"لا تدرّس مادة {subject} في فصل {school_class.name}"},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+        return None
+
     def _quiz_defaults(self, request):
         from django.utils.dateparse import parse_datetime
 
@@ -744,7 +804,9 @@ class TeacherQuizViewSet(viewsets.ModelViewSet):
             )
 
         if class_ids:
-            access_err = _validate_teacher_class_ids_response(teacher, class_ids)
+            access_err = self._validate_quiz_subject_classes_response(
+                teacher, fields["subject"], class_ids
+            )
             if access_err:
                 return access_err
             batch_group_id = uuid.uuid4()
@@ -836,10 +898,27 @@ class TeacherQuizViewSet(viewsets.ModelViewSet):
         class_ids = _parse_class_ids(request.data)
         sync_classes = str(data.get("syncClasses", "false")).lower() in ("1", "true", "yes")
 
-        if sync_classes and class_ids and instance.group_id:
-            access_err = _validate_teacher_class_ids_response(instance.teacher, class_ids)
+        effective_subject = str(patch_fields.get("subject", instance.subject) or "").strip()
+        if "subject" in patch_fields:
+            patch_fields["subject"] = effective_subject
+        existing_class_ids = {str(quiz.school_class_id) for quiz in targets}
+        requested_class_ids = {str(class_id) for class_id in class_ids}
+        classes_changed = bool(sync_classes and class_ids) and (
+            requested_class_ids != existing_class_ids
+        )
+        if "subject" in patch_fields or classes_changed:
+            classes_to_check = (
+                class_ids
+                if sync_classes and class_ids
+                else [str(quiz.school_class_id) for quiz in targets]
+            )
+            access_err = self._validate_quiz_subject_classes_response(
+                instance.teacher, effective_subject, classes_to_check
+            )
             if access_err:
                 return access_err
+
+        if sync_classes and class_ids and instance.group_id:
             try:
                 with transaction.atomic():
                     self._sync_group_targets(instance, class_ids, patch_fields, questions_data)
@@ -1907,15 +1986,17 @@ class ParentQuizzesView(APIView):
             return Response({"detail": "الاختبار غير متاح حالياً"}, status=status.HTTP_400_BAD_REQUEST)
 
         questions = list(quiz.questions.all())
-        for index, question in enumerate(questions):
-            if question.question_type != QuestionType.ESSAY:
-                continue
-            text = str(answers[index] if index < len(answers) else "").strip()
-            if not text and str(question.id) not in essay_files:
-                return Response(
-                    {"detail": "يرجى كتابة إجابة أو إرفاق ملف لكل سؤال مقالي"},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
+        auto_submit = str(request.data.get("autoSubmit", "")).lower() in ("1", "true", "yes")
+        if not auto_submit:
+            for index, question in enumerate(questions):
+                if question.question_type != QuestionType.ESSAY:
+                    continue
+                text = str(answers[index] if index < len(answers) else "").strip()
+                if not text and str(question.id) not in essay_files:
+                    return Response(
+                        {"detail": "يرجى كتابة إجابة أو إرفاق ملف لكل سؤال مقالي"},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
 
         auto_score = score_quiz_answers(questions, answers)
         max_score = quiz_max_score(questions)
@@ -1942,6 +2023,15 @@ class ParentQuizzesView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
             attempt_number = attempt.attempt_number
+            if QuizSubmission.objects.filter(
+                quiz=quiz, student=child, attempt_number=attempt_number
+            ).exists():
+                attempt.submitted_at = now
+                attempt.save(update_fields=["submitted_at"])
+                return Response(
+                    {"detail": "تم تسليم إجاباتك مسبقاً ولا يمكن تعديلها"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
             # Elapsed time is measured on the server from the recorded start.
             time_spent = max(0, int((now - attempt.started_at).total_seconds()))
             submission = QuizSubmission.objects.create(
